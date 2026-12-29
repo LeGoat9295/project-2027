@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://*.supabase.co; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#101010">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="2027">
+  <title>PROJECT 2027</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="icon" href="icons/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#view">Skip to content</a>
+  <div id="banner" class="banner-error" role="alert" hidden><span>Couldn't save. Export a backup.</span><button type="button" class="btn secondary" id="banner-export">Export</button></div>
+  <p id="test-date" class="test-date" hidden></p>
+  <nav class="nav" aria-label="Main">
+    <p class="wordmark" aria-hidden="true">PROJECT 2027</p>
+    <a href="#/overview" data-nav="overview"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg><span>Overview</span></a>
+    <a href="#/goals" data-nav="goals"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg><span>Goals</span></a>
+    <a href="#/activity" data-nav="activity"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><span>Activity</span></a>
+    <a href="#/settings" data-nav="settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M9 14v6"/></svg><span>Settings</span></a>
+    <div class="sidebar-extra">
+      <button type="button" class="btn primary wide" id="sidebar-quick"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> Quick update</button>
+      <div id="sidebar-profile"></div>
+    </div>
+  </nav>
+  <main id="view" tabindex="-1"><noscript><p>PROJECT 2027 needs JavaScript turned on.</p></noscript></main>
+  <button type="button" class="fab" id="fab" aria-label="Quick update" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+  <dialog id="sheet" aria-labelledby="sheet-title" aria-modal="true"></dialog>
+  <dialog id="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-modal="true"></dialog>
+  <div id="toast" class="toast" role="status"></div>
+  <p id="announce" class="sr-only" aria-live="polite"></p>
+  <script src="config.js"></script>
+  <script src="goals.js"></script>
+  <script src="sync.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

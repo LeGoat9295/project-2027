@@ -1,0 +1,733 @@
+/* PROJECT 2027: data model, dates, calculations and validation.
+   Pure functions only: no DOM and no storage in this file. */
+'use strict';
+
+const P27 = (() => {
+  const SCHEMA_VERSION = 4;
+  const APP_ID = 'project-2027';
+  const YEAR_START = '2027-01-01';
+  const YEAR_END = '2027-12-31';
+  const DIFFICULTIES = ['easy', 'medium', 'hard'];
+  const TYPES = ['completion', 'numerical', 'habit', 'milestone', 'performance'];
+  const STATUSES = ['not_started', 'in_progress', 'completed'];
+  const DIRECTIONS = ['lower', 'higher', 'atmost', 'exact', 'range'];
+  const DEFAULT_POINTS = { easy: 30, medium: 50, hard: 100 };
+  // Types whose completion percentage may be set by hand (or agreed in a group review).
+  const MANUAL_TYPES = ['completion', 'milestone', 'habit'];
+  const MAX_POINTS = 1000; // highest value Settings accepts for one goal
+  // A template adds special tracking, and only applies while the goal keeps its matching type.
+  const TEMPLATE_TYPE = { books: 'numerical', coaches: 'numerical', golfers: 'numerical', money: 'numerical', golf: 'performance', body: 'performance', loan: 'numerical', practice: 'milestone' };
+
+  /* ---------- Dates: calendar days as 'YYYY-MM-DD' strings, local time ---------- */
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const localDay = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  // Day arithmetic runs on a UTC day count, so daylight saving cannot add or drop a day.
+  const dayNum = (s) => { const [y, m, d] = s.split('-').map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
+  const fromNum = (n) => new Date(n * 86400000).toISOString().slice(0, 10); // safe: n is a UTC day count, not a local time
+  const addDays = (s, n) => fromNum(dayNum(s) + n);
+  const weekday = (s) => (((dayNum(s) + 3) % 7) + 7) % 7; // Monday = 0
+  const weekStart = (s) => addDays(s, -weekday(s));
+  const isDay = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && s >= '2000-01-01' && s <= '2100-12-31' && fromNum(dayNum(s)) === s;
+  const isMonth = (s) => typeof s === 'string' && /^\d{4}-\d{2}$/.test(s) && isDay(`${s}-01`);
+  const formatDay = (s, options = { month: 'short', day: 'numeric', year: 'numeric' }) =>
+    new Date(dayNum(s) * 86400000).toLocaleDateString('en-US', { ...options, timeZone: 'UTC' });
+
+  function yearInfo(today) {
+    const before = today < YEAR_START;
+    const after = today > YEAR_END;
+    const dayOfYear = before ? 0 : after ? 365 : dayNum(today) - dayNum(YEAR_START) + 1;
+    return {
+      before,
+      after,
+      elapsed: (dayOfYear / 365) * 100,
+      daysLeft: Math.max(0, dayNum(YEAR_END) - dayNum(today)),
+      startsIn: before ? dayNum(YEAR_START) - dayNum(today) : 0,
+    };
+  }
+
+  /* ---------- Factories ----------
+     No starter goals live here: they are in private-setup/, which is never uploaded. */
+
+  let idCounter = 0;
+  const newId = (prefix) => `${prefix}_${Date.now().toString(36)}${(idCounter++).toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+  const metricConfig = (target = null, tolerance = null) => ({ target, tolerance, baseline: null });
+
+  function newGoal(fields = {}) {
+    const { config, ...rest } = fields;
+    return {
+      id: newId('g'), title: '', description: '', difficulty: 'easy', category: '', type: 'completion', template: '',
+      status: 'not_started', completedAt: null, startDate: '', deadline: '',
+      pinned: false, isPrivate: false, archived: false, health: false, notes: '',
+      createdAt: new Date().toISOString(), updatedAt: null,
+      config: {
+        unit: '', target: null, target2: null, direction: 'higher', baseline: null, tolerance: null, min: null, max: null,
+        frequency: 'daily', perWeek: 1, definition: '', weight: metricConfig(), fat: metricConfig(), ...config,
+      },
+      log: [], checkins: [], measurements: [], rounds: [], income: [],
+      money: { manual: null, netStart: null, netCurrent: null, history: [] },
+      milestones: [],
+      overrides: [], // dated manual percentages: {date, at, pct|null, agreed}
+      ...rest,
+    };
+  }
+
+  const newProfile = (id, name, goals) => ({ id, name, goals, activity: [], reviews: {} });
+
+  const freshState = () => ({
+    app: APP_ID,
+    schemaVersion: SCHEMA_VERSION,
+    activeProfileId: 'p1',
+    profiles: [newProfile('p1', 'Parker', []), newProfile('p2', 'Chloe', [])],
+    settings: { points: { ...DEFAULT_POINTS }, goalsView: 'list', lastExport: null },
+  });
+
+  /* ---------- Calculations ---------- */
+
+  const templateOf = (goal) => (TEMPLATE_TYPE[goal.template] === goal.type ? goal.template : '');
+  const latestFirst = (a, b) => b.date.localeCompare(a.date) || b.at.localeCompare(a.at);
+  const latest = (entries) => [...entries].sort(latestFirst)[0] || null;
+  const clamp = (n) => Math.max(0, Math.min(100, n));
+  const num = (n, digits = 2) => n.toLocaleString('en-US', { maximumFractionDigits: digits });
+  const money = (n) => `${n < 0 ? '-' : ''}$${num(Math.abs(n))}`;
+
+  // Golfer counts are per month, so the latest month wins there; other counts go by date.
+  function currentEntry(goal) {
+    if (templateOf(goal) !== 'golfers') return latest(goal.log);
+    return latest(goal.log.map((e) => ({ ...e, date: e.month || e.date.slice(0, 7), entryDate: e.date })));
+  }
+
+  const earnings = (goal) => (goal.income.length
+    ? goal.income.reduce((sum, e) => sum + Math.round(e.amount * 100), 0) / 100
+    : goal.money.manual);
+
+  const roundsIn2027 = (goal) => goal.rounds.filter((r) => r.date >= YEAR_START && r.date <= YEAR_END);
+  function scoringAverage(goal) {
+    const rounds = roundsIn2027(goal);
+    return rounds.length ? rounds.reduce((sum, r) => sum + r.score, 0) / rounds.length : null;
+  }
+
+  // One decimal, unless that would hide which side of the target the true value is on (71.96 shows as 71.96, not 72.0).
+  function formatAverage(value, target) {
+    const short = value.toFixed(1);
+    if (target === null || value === target || Number(short) !== target) return short;
+    // The tiny nudge absorbs floating-point noise (71.96 * 100 is 7195.999...).
+    return ((value < target ? Math.floor(value * 100 + 1e-7) : Math.ceil(value * 100 - 1e-7)) / 100).toFixed(2);
+  }
+
+  /* How far a value is from the target. 0 means on target.
+     `strict` means the value has to beat the target, not just equal it. */
+  function distance(value, rule, strict) {
+    const { direction, target, tolerance, min, max } = rule;
+    if (direction === 'range') {
+      if (min === null || max === null) return null;
+      return Math.max(min - value, value - max, 0);
+    }
+    if (target === null) return null;
+    if (direction === 'exact') return Math.max(Math.abs(value - target) - (tolerance || 0), 0);
+    const gap = direction === 'higher' ? target - value : value - target;
+    if (direction !== 'atmost' && strict && gap === 0) return Number.MIN_VALUE;
+    return Math.max(gap, 0);
+  }
+
+  /* Progress toward a performance target: {pct|null, reached, inTargetFromStart} */
+  function measure(current, baseline, rule, strict = false) {
+    const now = current === null ? null : distance(current, rule, strict);
+    const reached = now === 0;
+    if (now === null || baseline === null) return { pct: null, reached, baselineInTarget: false };
+    const start = distance(baseline, rule, strict);
+    if (start === 0) return { pct: null, reached, baselineInTarget: true };
+    const linear = rule.direction === 'lower' || rule.direction === 'higher';
+    if (linear && baseline === rule.target) return { pct: null, reached, baselineInTarget: false }; // nothing to measure from
+    let pct;
+    if (linear) pct = ((baseline - current) / (baseline - rule.target)) * 100;
+    else pct = (1 - now / start) * 100;
+    if (!reached) pct = Math.min(pct, 99.99);
+    return { pct: clamp(pct), reached, baselineInTarget: false };
+  }
+
+  function targetText(rule, unit = '') {
+    const u = unit ? (unit === '%' ? '%' : ` ${unit}`) : '';
+    const { direction, target, tolerance, min, max } = rule;
+    if (direction === 'range') return min === null || max === null ? 'Not set' : `${num(min)} to ${num(max)}${u}`;
+    if (target === null) return 'Not set';
+    if (direction === 'exact') return `${num(target)}${tolerance ? ` ± ${num(tolerance)}` : ''}${u}`;
+    return `${{ lower: 'Lower is better: ', higher: 'Higher is better: ', atmost: 'At most ' }[direction]}${num(target)}${u}`;
+  }
+
+  const bodyMetrics = (goal) => ['weight', 'fat'].map((key) => {
+    const config = goal.config[key];
+    const entry = latest(goal.measurements.filter((m) => m.metric === key));
+    const current = entry ? entry.value : null;
+    const rule = { direction: 'exact', target: config.target, tolerance: config.tolerance };
+    return {
+      key, current, baseline: config.baseline, rule,
+      label: key === 'weight' ? 'Weight' : 'Body fat',
+      unit: key === 'weight' ? 'lb' : '%',
+      ...measure(current, config.baseline, rule),
+    };
+  });
+
+  const hasCheckins = (goal) => goal.type === 'habit' || templateOf(goal) === 'practice';
+  const isDollars = (goal) => goal.type === 'numerical' && (['money', 'loan'].includes(templateOf(goal)) || goal.config.unit === 'dollars');
+
+  /* Habit periods are days (daily) or Monday-to-Sunday weeks (weekly), counted from
+     Jan 1 2027 (or a later start date) through today. An unfinished day or week is
+     only counted once it is met, so it never breaks a streak. */
+  function habitStats(goal, today) {
+    const start = goal.startDate > YEAR_START ? goal.startDate : YEAR_START;
+    const end = today > YEAR_END ? YEAR_END : today;
+    const done = new Set(goal.checkins);
+    const isWeekly = goal.config.frequency === 'weekly';
+    const stats = { current: 0, longest: 0, consistency: null, met: 0, periods: 0, weekly: isWeekly, weekCount: 0, weekNeed: goal.config.perWeek };
+
+    // Count this week's check-ins inside 2027; a partial first or last week needs no more days than it has.
+    const week = (monday) => {
+      let count = 0;
+      let available = 0;
+      for (let i = 0; i < 7; i++) {
+        const day = addDays(monday, i);
+        if (day < start || day > YEAR_END) continue;
+        available++;
+        if (done.has(day)) count++;
+      }
+      return { count, need: Math.min(goal.config.perWeek, available || goal.config.perWeek) };
+    };
+    const thisWeek = week(weekStart(today));
+    stats.weekCount = thisWeek.count;
+    stats.weekNeed = thisWeek.need;
+
+    if (end < start) return stats;
+    let run = 0;
+    const add = (met, unfinished) => {
+      if (unfinished && !met) return;
+      stats.periods++;
+      if (met) { stats.met++; run++; } else run = 0;
+      stats.longest = Math.max(stats.longest, run);
+      stats.current = run;
+    };
+    if (isWeekly) {
+      for (let monday = weekStart(start); monday <= end; monday = addDays(monday, 7)) {
+        const { count, need } = week(monday);
+        const lastDay = addDays(monday, 6) > YEAR_END ? YEAR_END : addDays(monday, 6);
+        add(count >= need, lastDay >= today);
+      }
+    } else {
+      for (let day = start; day <= end; day = addDays(day, 1)) add(done.has(day), day === today);
+    }
+    stats.consistency = stats.periods ? (stats.met / stats.periods) * 100 : null;
+    return stats;
+  }
+
+  /* ---------- Scoring ----------
+     completion() is the one place that decides how complete a goal is (0 to 100).
+     Points, totals, the competition page and the monthly comparison all come from it. */
+
+  /* Share of ALL habit periods in the year that were met, so an early perfect run stays small. */
+  function habitShare(goal) {
+    const start = goal.startDate > YEAR_START ? goal.startDate : YEAR_START;
+    if (start > YEAR_END) return 0;
+    const done = new Set(goal.checkins.filter((d) => d >= start && d <= YEAR_END));
+    if (goal.config.frequency !== 'weekly') return (done.size / (dayNum(YEAR_END) - dayNum(start) + 1)) * 100;
+    let met = 0;
+    let periods = 0;
+    for (let monday = weekStart(start); monday <= YEAR_END; monday = addDays(monday, 7)) {
+      let count = 0;
+      let available = 0;
+      for (let i = 0; i < 7; i++) {
+        const day = addDays(monday, i);
+        if (day < start || day > YEAR_END) continue;
+        available++;
+        if (done.has(day)) count++;
+      }
+      periods++;
+      if (count >= Math.min(goal.config.perWeek, available)) met++;
+    }
+    return (met / periods) * 100;
+  }
+
+  /* A goal as it stood at the end of `day`, rebuilt from its dated records. Nothing is stored. */
+  function asOf(goal, day) {
+    const upTo = (list) => list.filter((e) => e.date <= day);
+    const done = goal.status === 'completed' && goal.completedAt <= day;
+    const total = latest(upTo(goal.money.history));
+    const golfers = templateOf(goal) === 'golfers';
+    return {
+      ...goal,
+      status: done || goal.status !== 'completed' ? goal.status : 'in_progress',
+      completedAt: done ? goal.completedAt : null,
+      log: goal.log.filter((e) => (golfers ? (e.month || e.date.slice(0, 7)) <= day.slice(0, 7) : e.date <= day)),
+      checkins: goal.checkins.filter((d) => d <= day),
+      measurements: upTo(goal.measurements),
+      rounds: upTo(goal.rounds),
+      income: upTo(goal.income),
+      money: { ...goal.money, manual: total ? total.value : null },
+      milestones: goal.milestones.map((m) => ({ ...m, done: m.done && m.doneDate !== null && m.doneDate <= day })),
+      overrides: upTo(goal.overrides),
+    };
+  }
+
+  /* The percentage worked out from the goal's own records, ignoring manual values and completion. */
+  function calculated(goal) {
+    const template = templateOf(goal);
+    const none = (note = '') => ({ pct: 0, note });
+    // Below the target, rounding must never produce 100.
+    const share = (pct, full) => ({ pct: full ? 100 : Math.min(clamp(pct), 99.99), note: '' });
+    if (goal.type === 'completion') return none();
+    if (goal.type === 'milestone') {
+      const count = goal.milestones.filter((m) => m.done).length;
+      return count ? share((count / goal.milestones.length) * 100, count === goal.milestones.length) : none();
+    }
+    if (goal.type === 'habit') {
+      const pct = habitShare(goal);
+      return share(pct, pct >= 100);
+    }
+    if (goal.type === 'numerical') {
+      const entry = currentEntry(goal);
+      if (template === 'loan') {
+        const start = goal.config.baseline;
+        if (!(start > 0)) return none('Add the starting balance to earn points.');
+        return entry ? share(((start - entry.value) / start) * 100, entry.value === 0) : none();
+      }
+      const target = goal.config.target;
+      const value = template === 'money' ? earnings(goal) : entry ? entry.value : null;
+      return value !== null && target > 0 ? share((value / target) * 100, value >= target) : none();
+    }
+    // performance
+    if (template === 'body') {
+      const metrics = bodyMetrics(goal);
+      // A metric that started in target is left out while it stays there; anything missing counts 0.
+      const counted = metrics.filter((m) => !(m.baselineInTarget && m.reached));
+      if (!counted.length) return none('Both starting values are already in target, so this stays at 0% until you mark it complete.');
+      const sum = counted.reduce((total, m) => total + (m.pct ?? 0), 0);
+      const notes = metrics.map((m) => {
+        if (m.baseline === null || m.current === null) return `${m.label}: counts as 0% until it has a starting value and an entry.`;
+        if (!m.baselineInTarget) return '';
+        return m.reached ? `${m.label}: started in target, so it is left out of the average while it stays there.` : `${m.label}: started in target and has left it, so it counts as 0%.`;
+      }).filter(Boolean);
+      return { ...share(sum / counted.length, counted.every((m) => m.pct === 100)), note: notes.join(' ') };
+    }
+    const result = trackedPerformance(goal);
+    // Judged on the starting value alone, so the explanation shows before anything is logged.
+    const start = goal.config.baseline;
+    if (start !== null && measure(start, start, goal.config, template === 'golf').baselineInTarget) return none('Your starting value is already in target, so this stays at 0% until you mark it complete.');
+    if (start === null) return none('Add a starting value to earn points.');
+    if (result.value === null) return none('Log an entry to earn points.');
+    return result.pct === null ? none('The starting value leaves nothing to measure progress from.') : share(result.pct, result.pct >= 100);
+  }
+
+  /* {pct 0..100, source: 'complete'|'manual'|'agreed'|'calculated', date, note} */
+  function completion(goal) {
+    if (goal.status === 'completed') return { pct: 100, source: 'complete', date: goal.completedAt, note: '' };
+    // A value carried over from another device applies to every tracking type; hand-set ones only to some.
+    const manual = latest(goal.overrides);
+    if (manual && manual.pct !== null && (manual.carried || MANUAL_TYPES.includes(goal.type))) {
+      return { pct: manual.pct, source: manual.carried ? 'carried' : manual.agreed ? 'agreed' : 'manual', date: manual.date, note: '' };
+    }
+    return { ...calculated(goal), source: 'calculated', date: null };
+  }
+
+  /* Never rounds up to 100. */
+  const pctText = (pct) => (pct >= 100 ? '100%' : pct > 0 && pct < 1 ? '<1%' : `${Math.floor(pct + 1e-9)}%`);
+  const pts = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  /* Points are worked in cents so that displayed goal points always add up to displayed totals. */
+  function goalCents(goal, points) {
+    const worth = points[goal.difficulty];
+    const { pct } = completion(goal);
+    if (pct >= 100) return worth * 100;
+    return Math.max(0, Math.min(Math.round(worth * pct), worth * 100 - 1));
+  }
+  const goalPoints = (goal, points) => goalCents(goal, points) / 100;
+
+  /* Points are derived, never stored. Archived goals are left out of both earned and possible. */
+  function score(profile, points) {
+    const goals = profile.goals.filter((g) => !g.archived);
+    const blank = () => ({ total: 0, completed: 0, cents: 0, possible: 0, sum: 0 });
+    const all = blank();
+    const by = Object.fromEntries(DIFFICULTIES.map((d) => [d, blank()]));
+    let inProgress = 0;
+    for (const goal of goals) {
+      const { pct } = completion(goal);
+      const cents = goalCents(goal, points);
+      const done = goal.status === 'completed';
+      if (!done && (goal.status === 'in_progress' || pct > 0)) inProgress++;
+      for (const bucket of [all, by[goal.difficulty]]) {
+        bucket.total++;
+        bucket.possible += points[goal.difficulty];
+        bucket.cents += cents;
+        bucket.sum += pct;
+        if (done) bucket.completed++;
+      }
+    }
+    const close = ({ cents, sum, ...bucket }) => ({
+      ...bucket,
+      earned: cents / 100,
+      completion: bucket.total ? sum / bucket.total : 0, // plain average of goal percentages
+      pointsPct: bucket.possible ? cents / bucket.possible : 0,
+    });
+    return { ...close(all), inProgress, by: Object.fromEntries(DIFFICULTIES.map((d) => [d, close(by[d])])) };
+  }
+
+  const monthsSoFar = (today) => (today < YEAR_START ? 0 : today > YEAR_END ? 12 : Number(today.slice(5, 7)));
+  const monthEnd = (i) => (i >= 11 ? YEAR_END : addDays(`2027-${pad(i + 2)}-01`, -1));
+
+  /* Score at the end of each month of 2027, from dated records. Months not yet reached are null.
+     The current month is everything recorded so far, so it matches the live total. */
+  function monthly(profile, points, today) {
+    return Array.from({ length: 12 }, (_, i) => {
+      if (i >= monthsSoFar(today)) return null;
+      const end = monthEnd(i);
+      return score(end >= today ? profile : { ...profile, goals: profile.goals.map((g) => asOf(g, end)) }, points);
+    });
+  }
+
+  /* Everything the competition page may show about one profile, and nothing else.
+     Private goals contribute numbers only: no title, value, measurement or note leaves this function.
+     A future sync service would share exactly this object. */
+  function summary(profile, points, today) {
+    const live = profile.goals.filter((g) => !g.archived);
+    const done = live.filter((g) => g.status === 'completed').sort((a, b) => b.completedAt.localeCompare(a.completedAt));
+    return {
+      id: profile.id,
+      name: profile.name,
+      ...score(profile, points),
+      monthly: monthly(profile, points, today).map((m) => (m ? m.earned : null)),
+      recent: done.slice(0, 5).map((g) => ({ title: g.isPrivate ? null : g.title, date: g.completedAt })),
+      reviewable: live.filter((g) => !g.isPrivate && MANUAL_TYPES.includes(g.type) && g.status !== 'completed').map((g) => {
+        const { pct, source, date } = completion(g);
+        return { id: g.id, title: g.title, pct, source, date };
+      }),
+    };
+  }
+
+  /* ---------- Sync: what leaves the device, and what comes back ----------
+     Every field sent is named here. Nothing is copied and then deleted, so a new
+     data field stays on the device until someone adds it on purpose. */
+
+  const totalsOf = (s) => ({ total: s.total, completed: s.completed, earned: s.earned, possible: s.possible, completion: s.completion, pointsPct: s.pointsPct });
+
+  function syncPayload(profile, points, today) {
+    const shared = summary(profile, points, today);
+    return {
+      name: shared.name,
+      points: { easy: points.easy, medium: points.medium, hard: points.hard },
+      totals: {
+        ...totalsOf(shared),
+        inProgress: shared.inProgress,
+        by: Object.fromEntries(DIFFICULTIES.map((d) => [d, totalsOf(shared.by[d])])),
+        monthly: shared.monthly,
+      },
+      goals: profile.goals.map((g, position) => ({
+        id: g.id,
+        difficulty: g.difficulty,
+        private: g.isPrivate,
+        archived: g.archived,
+        position,
+        status: g.status,
+        completedOn: g.completedAt,
+        pct: completion(g).pct,
+        points: goalPoints(g, points),
+        ...(g.isPrivate ? {} : { title: g.title }),
+      })),
+    };
+  }
+
+  /* Never used: nothing has been added to this profile. */
+  const untouched = (profile) => !profile.goals.length && !profile.activity.length && !Object.keys(profile.reviews).length;
+
+  /* Anything recorded that a copy from the server must not replace. */
+  const hasProgress = (g) => g.status !== 'not_started'
+    || [g.log, g.checkins, g.measurements, g.rounds, g.income, g.money.history].some((list) => list.length > 0)
+    || g.milestones.some((m) => m.done)
+    || g.money.manual !== null || g.money.netCurrent !== null
+    || g.overrides.some((o) => o.pct !== null);
+
+  const share = (v) => (Number.isFinite(Number(v)) ? clamp(Number(v)) : 0);
+
+  const UNKNOWN = 'Private goal'; // stands in for a title this device has never seen
+
+  /* Combine this device's profile with the synced rows, for a device taking over.
+     Goals with recorded progress stay as they are. Others take the synced status,
+     with the percentage carried as a dated value. Missing goals are added.
+     Either way, a goal private on either side stays private. */
+  function mergeSynced(profile, rows, starters, day) {
+    const local = new Map(profile.goals.map((g) => [g.id, g]));
+    const starter = new Map(starters.map((g) => [g.id, g]));
+    const at = new Date().toISOString();
+    const synced = [...rows].sort((a, b) => a.position - b.position).map((row) => {
+      const mine = local.get(row.id);
+      if (mine && hasProgress(mine)) return row.private && !mine.isPrivate ? { ...mine, isPrivate: true } : mine;
+      const known = starter.get(row.id);
+      const goal = JSON.parse(JSON.stringify(mine || known || newGoal({ id: row.id })));
+      // A title typed here for a private goal is kept, even if the synced copy still shows an older one.
+      const ownTitle = mine?.isPrivate && mine.title !== UNKNOWN;
+      const title = !ownTitle && !row.private && row.title ? row.title : goal.title || UNKNOWN;
+      const done = row.status === 'completed' && isDay(row.completedOn);
+      Object.assign(goal, {
+        title,
+        difficulty: DIFFICULTIES.includes(row.difficulty) ? row.difficulty : goal.difficulty,
+        isPrivate: !!row.private || !!mine?.isPrivate,
+        archived: !!row.archived,
+        status: done ? 'completed' : row.status === 'in_progress' ? 'in_progress' : 'not_started',
+        completedAt: done ? row.completedOn : null,
+      });
+      const pct = share(row.pct);
+      goal.overrides = !done && pct > 0 ? [{ date: day, at, pct, agreed: false, carried: true }] : [];
+      return goal;
+    });
+    const sent = new Set(rows.map((r) => r.id));
+    return { ...profile, goals: synced.concat(profile.goals.filter((g) => !sent.has(g.id))) };
+  }
+
+  /* For import: a goal already private on this device or in the synced copy stays private.
+     Only the owner's own switch makes a goal public. */
+  function keepPrivate(incoming, current, rows) {
+    const mine = new Map(current.goals.map((g) => [g.id, g]));
+    const hidden = new Set(rows.filter((r) => r.private).map((r) => r.id));
+    let kept = 0;
+    const goals = incoming.goals.map((g) => {
+      const old = mine.get(g.id);
+      if (!old?.isPrivate && !hidden.has(g.id)) return g;
+      if (!g.isPrivate) kept++;
+      const title = old?.isPrivate && g.title === UNKNOWN ? old.title : g.title;
+      return { ...g, title, isPrivate: true };
+    });
+    return { profile: { ...incoming, goals }, kept };
+  }
+
+  /* The comparison column for the other person, built only from what the server let us read.
+     Every value is forced to the expected kind before it reaches the screen. */
+  function remoteSide(id, row, goals) {
+    const t = row.totals || {};
+    const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const bucket = (b = {}) => ({ total: n(b.total), completed: n(b.completed), earned: n(b.earned), possible: n(b.possible), completion: share(b.completion), pointsPct: Math.max(0, Math.min(1, n(b.pointsPct))) });
+    return {
+      id,
+      name: String(row.name || (id === 'p1' ? 'Parker' : 'Chloe')).slice(0, 30),
+      ...bucket(t),
+      inProgress: n(t.inProgress),
+      by: Object.fromEntries(DIFFICULTIES.map((d) => [d, bucket(t.by?.[d])])),
+      monthly: Array.from({ length: 12 }, (_, i) => (t.monthly?.[i] === null || t.monthly?.[i] === undefined ? null : n(t.monthly[i]))),
+      recent: goals.filter((g) => g.status === 'completed' && !g.archived && isDay(g.completedOn))
+        .sort((a, b) => b.completedOn.localeCompare(a.completedOn)).slice(0, 5)
+        .map((g) => ({ title: g.private || !g.title ? null : String(g.title), date: g.completedOn })),
+      reviewable: [],
+    };
+  }
+
+  /* One summary per goal for rows, cards and banners: {pct|null, metric, reached} */
+  function progress(goal, today) {
+    const tracked = trackedProgress(goal, today);
+    const { pct, source } = completion(goal);
+    // A completion goal has no bar until something sets a percentage.
+    return { ...tracked, pct: goal.type === 'completion' && source === 'calculated' ? null : pct, reached: tracked.reached || pct >= 100 };
+  }
+
+  function trackedPerformance(goal) {
+    const rule = goal.config;
+    if (templateOf(goal) === 'golf') {
+      const average = scoringAverage(goal);
+      const m = measure(average, rule.baseline, rule, true);
+      return { pct: m.pct, reached: m.reached, baselineInTarget: m.baselineInTarget, value: average, metric: average === null ? '—' : `${formatAverage(average, rule.target)} avg` };
+    }
+    const entry = latest(goal.measurements.filter((x) => x.metric === 'main'));
+    const value = entry ? entry.value : null;
+    const m = measure(value, rule.baseline, rule);
+    const unit = rule.unit ? (rule.unit === '%' ? '%' : ` ${rule.unit}`) : '';
+    return { pct: m.pct, reached: m.reached, baselineInTarget: m.baselineInTarget, value, metric: value === null ? '—' : `${num(value)}${unit}` };
+  }
+
+  function trackedProgress(goal, today) {
+    const template = templateOf(goal);
+    const statusText = { not_started: 'Not started', in_progress: 'In progress', completed: 'Completed' }[goal.status];
+    if (goal.type === 'completion') return { metric: statusText, reached: false };
+    if (goal.type === 'milestone') {
+      const total = goal.milestones.length;
+      const count = goal.milestones.filter((m) => m.done).length;
+      return { metric: total ? `${count} / ${total} steps` : 'No steps yet', reached: total > 0 && count === total };
+    }
+    if (goal.type === 'habit') {
+      const s = habitStats(goal, today);
+      return { metric: s.weekly ? `${s.weekCount} of ${s.weekNeed} this week` : `${s.current}-day streak`, reached: false };
+    }
+    if (goal.type === 'numerical') {
+      const entry = currentEntry(goal);
+      const value = template === 'money' ? earnings(goal) : entry ? entry.value : null;
+      const show = (n) => (n === null ? '—' : isDollars(goal) ? money(n) : num(n));
+      if (template === 'loan') return { value, metric: value === null ? '—' : `${money(value)} left`, reached: goal.config.baseline > 0 && value === 0 };
+      const target = goal.config.target;
+      return {
+        metric: `${show(value)}${target === null ? '' : ` / ${show(target)}`}`,
+        value,
+        reached: value !== null && target !== null && value >= target,
+      };
+    }
+    if (template === 'body') {
+      const metrics = bodyMetrics(goal);
+      return {
+        metric: metrics.every((m) => m.current === null) ? '—' : metrics.map((m) => (m.current === null ? '—' : `${num(m.current)}${m.unit === '%' ? '%' : ' lb'}`)).join(' · '),
+        reached: metrics.every((m) => m.reached),
+      };
+    }
+    return trackedPerformance(goal);
+  }
+
+  /* ---------- Validation ----------
+     Each checker throws with the path of the first problem. Unknown keys are rejected,
+     so nothing unexpected is ever stored. Used on load, on every save and on import. */
+
+  const bad = (path, what) => { throw new Error(`${path || 'file'}: ${what}`); };
+  const text = (max) => (v, p) => { if (typeof v !== 'string' || v.length > max) bad(p, `expected text up to ${max} characters`); };
+  const number = (min, max) => (v, p) => { if (typeof v !== 'number' || !Number.isFinite(v) || v < min || v > max) bad(p, `expected a number from ${num(min)} to ${num(max)}`); };
+  const integer = (min, max) => (v, p) => { number(min, max)(v, p); if (!Number.isInteger(v)) bad(p, 'expected a whole number'); };
+  const bool = (v, p) => { if (typeof v !== 'boolean') bad(p, 'expected true or false'); };
+  const oneOf = (...options) => (v, p) => { if (!options.includes(v)) bad(p, `expected one of ${options.map((o) => o || '(empty)').join(', ')}`); };
+  const day = (v, p) => { if (!isDay(v)) bad(p, 'expected a date like 2027-03-01'); };
+  const month = (v, p) => { if (!isMonth(v)) bad(p, 'expected a month like 2027-03'); };
+  const optionalDay = (v, p) => { if (v !== '') day(v, p); };
+  const stamp = (v, p) => { if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(v) || Number.isNaN(Date.parse(v))) bad(p, 'expected a timestamp'); };
+  const id = (v, p) => { if (typeof v !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(v) || v === 'new') bad(p, 'expected an ID'); };
+  const nullable = (check) => (v, p) => { if (v !== null) check(v, p); };
+  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const object = (shape, optional = {}) => (v, p) => {
+    if (!isObject(v)) bad(p, 'expected an object');
+    for (const key of Object.keys(v)) if (!Object.hasOwn(shape, key) && !Object.hasOwn(optional, key)) bad(`${p}.${key}`, 'unknown field');
+    for (const [key, check] of Object.entries(shape)) {
+      if (!Object.hasOwn(v, key)) bad(`${p}.${key}`, 'is missing');
+      check(v[key], `${p}.${key}`);
+    }
+    for (const [key, check] of Object.entries(optional)) if (Object.hasOwn(v, key)) check(v[key], `${p}.${key}`);
+  };
+  const list = (check, max, key = (item) => item.id) => (v, p) => {
+    if (!Array.isArray(v) || v.length > max) bad(p, `expected a list of up to ${max} items`);
+    const seen = new Set();
+    v.forEach((item, i) => {
+      check(item, `${p}[${i}]`);
+      if (seen.has(key(item))) bad(`${p}[${i}]`, 'is a duplicate');
+      seen.add(key(item));
+    });
+  };
+
+  const BIG = 1e12;
+  const amount = number(0, BIG);
+  const signed = number(-BIG, BIG);
+  const metric = object({ target: nullable(amount), tolerance: nullable(amount), baseline: nullable(amount) });
+  const config = object({
+    unit: text(30), target: nullable(amount), target2: nullable(amount), direction: oneOf(...DIRECTIONS),
+    baseline: nullable(amount), tolerance: nullable(amount), min: nullable(amount), max: nullable(amount),
+    frequency: oneOf('daily', 'weekly'), perWeek: integer(1, 7), definition: text(1000), weight: metric, fat: metric,
+  });
+  const goalShape = object({
+    id, title: text(200), description: text(4000), difficulty: oneOf(...DIFFICULTIES), category: text(40),
+    type: oneOf(...TYPES), template: oneOf('', ...Object.keys(TEMPLATE_TYPE)), status: oneOf(...STATUSES),
+    completedAt: nullable(day), startDate: optionalDay, deadline: optionalDay,
+    pinned: bool, isPrivate: bool, archived: bool, health: bool, notes: text(20000),
+    createdAt: stamp, updatedAt: nullable(stamp), config,
+    log: list(object({ id, date: day, at: stamp, value: amount }, { students: amount, month, note: text(200) }), 20000),
+    checkins: list(day, 800, (d) => d),
+    measurements: list(object({ id, date: day, at: stamp, value: amount, metric: oneOf('main', 'weight', 'fat') }), 20000),
+    rounds: list(object({ id, date: day, at: stamp, tournament: text(120), course: text(120), score: integer(30, 200) }), 2000),
+    income: list(object({ id, date: day, at: stamp, amount, source: text(120) }), 20000),
+    money: object({
+      manual: nullable(amount), netStart: nullable(signed), netCurrent: nullable(signed),
+      history: list(object({ date: day, at: stamp, value: nullable(amount) }), 800, (e) => e.date),
+    }),
+    milestones: list(object({ id, title: text(200), done: bool, doneDate: nullable(day) }), 200),
+    overrides: list(object({ date: day, at: stamp, pct: nullable(number(0, 100)), agreed: bool }, { carried: bool }), 2000, (e) => e.date),
+  });
+  const goal = (v, p) => {
+    goalShape(v, p);
+    if (!v.title.trim()) bad(`${p}.title`, 'is empty');
+    if ((v.status === 'completed') !== (v.completedAt !== null)) bad(`${p}.completedAt`, 'does not match the status');
+  };
+  const activity = object({ id, at: stamp, day, goalId: nullable(id), kind: oneOf('completion', 'progress', 'note'), text: text(4000), ref: text(80) });
+  const review = object({ well: text(5000), accomplished: text(5000), struggled: text(5000), priorities: text(5000), savedAt: stamp });
+  const reviews = (v, p) => {
+    if (!isObject(v)) bad(p, 'expected an object');
+    for (const [key, value] of Object.entries(v)) {
+      month(key, `${p}.${key}`);
+      review(value, `${p}.${key}`);
+    }
+  };
+  const profile = object({ id: oneOf('p1', 'p2'), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews });
+  const points = integer(0, MAX_POINTS);
+  const stateShape = object({
+    app: oneOf(APP_ID),
+    schemaVersion: oneOf(SCHEMA_VERSION),
+    activeProfileId: oneOf('p1', 'p2'),
+    profiles: list(profile, 2),
+    settings: object({ points: object({ easy: points, medium: points, hard: points }), goalsView: oneOf('list', 'cards'), lastExport: nullable(day) }),
+  });
+
+  /* Returns null when valid, otherwise a description of the first problem. */
+  function validate(state) {
+    try {
+      stateShape(state, '');
+      if (state.profiles.length !== 2) bad('.profiles', 'expected exactly two profiles');
+      return null;
+    } catch (error) {
+      return error.message.replace(/^\./, '');
+    }
+  }
+
+  /* Upgrades from older schema versions. MIGRATIONS[n] turns version n into n + 1.
+     Add one here (and bump SCHEMA_VERSION) whenever the data shape changes. */
+  const MIGRATIONS = {
+    // 1 to 2: new default points and second profile name. Anything the user changed is left alone.
+    1: (data) => {
+      const points = data.settings?.points;
+      if (points?.easy === 1 && points.medium === 3 && points.hard === 5) Object.assign(points, DEFAULT_POINTS);
+      const second = Array.isArray(data.profiles) ? data.profiles.find((p) => p?.id === 'p2') : null;
+      if (second?.name === 'Sister') second.name = 'Chloe';
+      data.schemaVersion = 2;
+      return data;
+    },
+    // 2 to 3: dated manual percentages and earnings totals.
+    2: (data) => {
+      const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+      for (const owner of profiles) {
+        for (const goal of Array.isArray(owner?.goals) ? owner.goals : []) {
+          if (!goal) continue;
+          goal.overrides ??= [];
+          if (!goal.money || goal.money.history) continue;
+          goal.money.history = [];
+          if (typeof goal.money.manual !== 'number') continue;
+          // Date the existing total by the last time it was recorded.
+          const recorded = (Array.isArray(owner.activity) ? owner.activity : [])
+            .filter((a) => a?.goalId === goal.id && String(a.ref).startsWith('earn:') && isDay(a.day))
+            .map((a) => a.day).sort().pop();
+          const at = [goal.updatedAt, goal.createdAt].find((v) => typeof v === 'string' && !Number.isNaN(Date.parse(v))) || new Date().toISOString();
+          goal.money.history.push({ date: recorded || localDay(new Date(at)), at, value: goal.money.manual });
+        }
+      }
+      data.schemaVersion = 3;
+      return data;
+    },
+    // 3 to 4: a manual percentage may be marked as carried over by sync. Existing data is unchanged.
+    3: (data) => {
+      data.schemaVersion = 4;
+      return data;
+    },
+  };
+  function migrate(data) {
+    let result = data;
+    while (result.schemaVersion < SCHEMA_VERSION) {
+      const step = MIGRATIONS[result.schemaVersion];
+      if (!step) throw new Error(`No upgrade path from data version ${result.schemaVersion}`);
+      result = step(result);
+    }
+    return result;
+  }
+
+  return {
+    SCHEMA_VERSION, APP_ID, YEAR_START, YEAR_END, DIFFICULTIES, TYPES, STATUSES, DEFAULT_POINTS, MAX_POINTS, TEMPLATE_TYPE, MANUAL_TYPES, MIGRATIONS,
+    hasCheckins, isDollars, habitShare, asOf, completion, pctText, pts, goalPoints, monthsSoFar, monthly, summary,
+    localDay, dayNum, addDays, weekday, weekStart, isDay, isMonth, formatDay, yearInfo,
+    newId, newGoal, freshState,
+    templateOf, latestFirst, latest, currentEntry, earnings, roundsIn2027, scoringAverage, formatAverage,
+    measure, targetText, bodyMetrics, habitStats, progress, score, validate, migrate, num, money,
+    syncPayload, mergeSynced, keepPrivate, remoteSide, untouched, hasProgress,
+  };
+})();
