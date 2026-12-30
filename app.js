@@ -124,6 +124,7 @@ const ui = {
   page: 'overview', goalId: null, quick: null, editing: false, dirty: false, entryId: null, calMonth: null,
   search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
   more: {}, pendingMore: null, focus: null, timeline: 'all', limit: 10, reviewMonth: null, showAllToday: false, importError: '',
+  photo: null, photosOf: null, photosPage: null, collageOpen: false,
   authError: '', authBusy: false, passwordOpen: false, passwordNote: '',
 };
 
@@ -436,6 +437,7 @@ const ICONS = {
   list: '<path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/>',
   cards: '<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  camera: '<path d="M4 8h4l1.5-3h5L16 8h4v11H4z"/><circle cx="12" cy="13" r="3.5"/>',
   lock: '<path d="M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0v3"/>',
   trophy: '<path d="M8 4h8v6a4 4 0 0 1-8 0zM8 6H4v2a4 4 0 0 0 4 4M16 6h4v2a4 4 0 0 1-4 4M12 14v6M8 20h8"/>',
   note: '<path d="M6 3h9l4 4v14H6zM9 11h7M9 15h7"/>',
@@ -797,7 +799,7 @@ function renderOverview() {
   const lists = `${today_}
     ${btn('quick', `${icon('plus')} Quick update`, { cls: 'primary wide', extra: 'id="quick-main"' })}
     ${pinned.length ? section('Pinned', rows(pinned, { plusOne: true })) : ''}`;
-  return `${head}<div class="${today_ || pinned.length ? 'columns' : 'single'}"><div>${hero}${versusRow()}</div><div>${lists}</div></div>`;
+  return `${head}<div class="${today_ || pinned.length ? 'columns' : 'single'}"><div>${hero}${versusRow()}${collageReady()}</div><div>${lists}</div></div>`;
 }
 
 /* A signed-in phone that only looks, and has nothing of its own: adding goals here is not the point. */
@@ -952,7 +954,7 @@ function review() {
 function renderActivity() {
   const due = dueDates();
   const late = due.filter((d) => d.late).length;
-  return `${pageHead('Activity')}${timeline()}${progressChart()}${more('activity', activityMore(due), late ? `More · ${late} late` : 'More')}`;
+  return `${pageHead('Activity')}${photosCard()}${timeline()}${progressChart()}${more('activity', activityMore(due), late ? `More · ${late} late` : 'More')}`;
 }
 
 /* Settings */
@@ -1010,7 +1012,7 @@ function accountBody() {
   }
   const kept = (m.keptPrivate || []).map((id) => findGoal(id)).filter((g) => g?.isPrivate);
   const keptNote = kept.length ? `<p role="status">Kept private because this device and your synced copy disagreed: ${kept.map((g) => esc(g.title)).join(', ')}. To share one, edit it and untick “Hide this goal's name from ${other}”.</p>` : '';
-  return `${head}${keptNote}<p class="hint">${other} sees your scores and the names of goals you haven't hidden. Your notes and numbers stay on this phone.</p>
+  return `${head}${keptNote}<p class="hint">${other} sees your scores, and the names and photos of goals you haven't hidden. Your notes and numbers stay on this phone.</p>
     ${m.problem ? `<p class="error-text" role="alert">${icon('alert')} Sync problem: ${esc(m.problem)}. Your changes are saved here and will be sent later.</p>` : ''}
     <div class="buttons">${m.problem ? btn('syncNow', 'Sync now') : ''}${out}</div>`;
 }
@@ -1058,7 +1060,7 @@ function advanced() {
     ${group('One person', `<div class="buttons">${singles}</div><p class="hint">Use this file to share with one person.</p>
       ${Store.latestBackup('takeover') ? `<div class="buttons">${btn('exportTakeover', 'Save the copy from before syncing', { cls: 'ghost' })}</div>` : ''}`)}
     ${group('Install on iPhone', `<ol><li>Open this app's https web address in Safari.</li><li>Tap the Share button.</li><li>Tap "Add to Home Screen", then "Add".</li><li>Open it from the home screen and enter your data there.</li></ol>`)}
-    <p class="hint">PROJECT 2027 · version 1.3 · data format ${P27.SCHEMA_VERSION}</p>
+    <p class="hint">PROJECT 2027 · version 1.4 · data format ${P27.SCHEMA_VERSION}</p>
     <div class="card danger"><p>Erases everything on this phone.${who ? ' The online copy stays.' : ''}</p>${btn('reset', 'Reset all data', { cls: 'destructive' })}</div>`;
 }
 
@@ -1071,12 +1073,155 @@ function renderSettings() {
     ${Sync.on || Sync.error ? card('Account', accountBody()) : ''}
     ${card('Backup', `<p class="muted">${lastExport ? `Last backup: ${short(lastExport)}` : 'No backup yet.'}</p>
       <div class="buttons">${btn('export', 'Save backup')}${btn('import', 'Restore backup', { extra: 'id="import-btn"' })}</div>
-      <p class="hint">Backups include private notes, health and money. Keep them safe.${both ? ' Includes both people.' : ''}${who ? ' Restore replaces your goals only.' : ''}</p>
+      <p class="hint">Backups include private notes, health and money. Keep them safe. Photos are not included.${both ? ' Includes both people.' : ''}${who ? ' Restore replaces your goals only.' : ''}</p>
       <input type="file" id="import-file" accept=".json,application/json" data-change="importFile" hidden>
       ${ui.importError ? `<p class="error-text" role="alert">${icon('alert')} ${esc(ui.importError)}</p>` : ''}`)}
     ${card('Your name', `<form data-form="rename" novalidate class="inline-form">${field('Your name', 'name', profile().name, { maxlength: 30 })}<button class="btn secondary">Save</button></form>
       ${who ? '' : '<p class="hint">Anyone using this phone can see both profiles.</p>'}`)}
     ${more('advanced', advanced(), 'Advanced')}`;
+}
+
+/* ---------- Photos ---------- */
+
+/* A person's goals by id: {title, isPrivate, completedAt}. The other person's come from the synced copy. */
+function goalsOf(id) {
+  const remote = Sync.person() ? Sync.meta().remote?.goals || [] : [];
+  const map = new Map(remote.filter((g) => g.person === id).map((g) => [g.id, { title: g.title || '', isPrivate: !!g.private, archived: !!g.archived, completedAt: g.completedOn }]));
+  if (!Sync.person() || id === Sync.person()) {
+    state.profiles.find((p) => p.id === id).goals.forEach((g) => map.set(g.id, { title: g.title, isPrivate: g.isPrivate, archived: g.archived, completedAt: g.completedAt }));
+  }
+  return map;
+}
+const personName = (id) => (Sync.person() ? nameOf(id) : state.profiles.find((p) => p.id === id).name);
+const canAddPhotos = () => !Sync.person() || Sync.meta().mode === 'tracking';
+const monthTitle = (key) => (key === '2027' ? '2027' : key === 'before' ? 'Before 2027' : P27.formatDay(`${key}-01`, { month: 'long', year: 'numeric' }));
+const photoTitle = (p) => goalsOf(p.owner).get(p.goalId)?.title || 'Goal photo';
+const thumb = (p) => btn('photo', `<img data-photo="${esc(p.id)}" alt="">`, { arg: p.id, cls: 'thumb', aria: `Photo: ${photoTitle(p)}, ${short(p.day)}` });
+
+/* On a goal: add a photo, and the ones it already has. */
+function photoStrip(goal) {
+  const own = Photos.of(state.activeProfileId).filter((p) => p.goalId === goal.id);
+  const can = canAddPhotos() && !goal.archived;
+  if (!can && !own.length) return '';
+  const who = goal.isPrivate ? 'Private goal: photos stay on this phone.' : Sync.person() ? `${esc(otherName())} can see these.` : '';
+  return `<div class="photos">${can ? `${btn('addPhoto', ui.addingPhoto ? 'Adding…' : `${icon('camera')} Add photo`, { id: goal.id, cls: 'secondary wide', disabled: ui.addingPhoto })}` : ''}
+    ${own.length ? `<div class="thumbs strip">${own.map(thumb).join('')}</div>` : ''}
+    ${who ? `<p class="hint">${who}</p>` : ''}</div>`;
+}
+
+/* The way in from Activity and Compare: the newest photos of both people. */
+function photosCard() {
+  const recent = state.profiles.flatMap((p) => Photos.of(p.id)).sort((a, b) => b.day.localeCompare(a.day) || b.at - a.at).slice(0, 4);
+  return `<a class="card photos-card" href="#/photos"><span class="link-row"><span>Photos</span>${recent.length ? '' : '<small class="muted">None yet</small>'}${icon('right')}</span>
+    ${recent.length ? `<span class="thumbs">${recent.map((p) => `<span class="thumb"><img data-photo="${esc(p.id)}" alt=""></span>`).join('')}</span>` : ''}</a>`;
+}
+
+/* For the first week of a month (all of January 2028 for the year): last month's collage. */
+function collageReady() {
+  const day = today();
+  const year = day > P27.YEAR_END;
+  if (day < `${monthKey(1)}-01` || day > '2028-01-31' || (!year && Number(day.slice(8)) > 7)) return '';
+  const key = year ? '2027' : monthKey(Number(day.slice(5, 7)) - 2);
+  const mine = Photos.inCollage(state.activeProfileId, key).length;
+  if (!mine && !state.profiles.some((p) => Photos.inCollage(p.id, key).length)) return '';
+  const name = year ? '2027' : P27.formatDay(`${key}-01`, { month: 'long' });
+  return `<a class="card link-row ready" href="#/photos" data-act="openCollage" data-arg="${key}">${icon('camera')}<span>${mine ? `Your ${name} collage is ready` : `${esc(otherName())}'s ${name} collage is ready`}</span>${icon('right')}</a>`;
+}
+
+let shownCollage = null; // {name, blob}: what "Save or share" sends
+let openPhoto = null; // the same for a single photo
+
+function collageOf(owner, key) {
+  const year = key === '2027';
+  const goals = [...goalsOf(owner).values()].filter((g) => !g.isPrivate && !g.archived && g.title && g.completedAt?.startsWith(key)).sort((a, b) => a.completedAt.localeCompare(b.completedAt));
+  const count = Photos.inCollage(owner, key).length;
+  const facts = [plural(count, 'photo')];
+  if (goals.length) facts.push(`${plural(goals.length, 'goal')} done`);
+  if (year) {
+    const side = Sync.person() ? Sync.sides().find((s) => s.id === owner) : P27.summary(state.profiles.find((p) => p.id === owner), points(), today());
+    facts.push(`${shortPts(side.earned)} points`);
+  }
+  return { owner, month: key, title: monthTitle(key), name: personName(owner), line: facts.join(' · '), done: goals.map((g) => g.title) };
+}
+
+/* Which months can be opened, and the one on show. */
+function photoPages(owner) {
+  const all = Photos.of(owner);
+  const pages = [];
+  if (today() < P27.YEAR_START || all.some((p) => p.day < P27.YEAR_START)) pages.push('before');
+  for (let i = 0; i < monthsSoFar(); i++) pages.push(monthKey(i));
+  const latest = pages[pages.length - 1];
+  if (monthsSoFar()) pages.push('2027');
+  const key = pages.includes(ui.photosPage) ? ui.photosPage : today() > P27.YEAR_END ? '2027' : latest;
+  return { pages, key, photos: all.filter((p) => (key === 'before' ? p.day < P27.YEAR_START : p.day.startsWith(key))) };
+}
+
+/* A finished month (or year) shows its collage; an unfinished one offers a look at it so far. */
+function collageShown(key) {
+  if (key === 'before') return false;
+  const finished = key === '2027' ? today() > P27.YEAR_END : today().slice(0, 7) > key;
+  return finished || key === '2027' || ui.collageOpen;
+}
+
+function renderPhotos() {
+  const me = state.activeProfileId;
+  const owner = ui.photosOf || me;
+  const people = state.profiles.map((p) => btn('photosOf', esc(personName(p.id)), { arg: p.id, cls: 'segment', extra: `aria-pressed="${p.id === owner}"` })).join('');
+  const { pages, key, photos } = photoPages(owner);
+  const at = pages.indexOf(key);
+  const step = (to, name, label) => btn('photosPage', icon(name), { arg: pages[to] || '', cls: 'icon-btn', aria: label, disabled: !pages[to] });
+  const usable = key === 'before' ? 0 : Photos.inCollage(owner, key).length;
+  const open = usable && collageShown(key);
+  const finished = key !== 'before' && (key === '2027' ? today() > P27.YEAR_END : today().slice(0, 7) > key);
+  const note = Photos.problem() === 'setup' ? 'Photo sharing is not set up yet. Photos stay on this phone until then.'
+    : Photos.problem() ? `Some photos could not be shared: ${esc(Photos.problem())}`
+      : owner === me && Photos.waiting() ? `${plural(Photos.waiting(), 'photo')} waiting to share.` : '';
+  const left = owner === me ? photos.filter((p) => !Photos.shared(p)).length : 0;
+  return `${pageHead('Photos', { back: `<a class="btn ghost back" href="#/activity" aria-label="Back to Activity">${icon('left')}</a>` })}
+    <div class="segmented" role="group" aria-label="Whose photos">${people}</div>
+    <div class="pager">${step(at - 1, 'left', 'Earlier')}<h2>${monthTitle(key)}</h2>${step(at + 1, 'right', 'Later')}</div>
+    ${note && Sync.person() ? `<p class="hint" role="status">${note}</p>` : ''}
+    ${usable && !finished && key !== '2027' ? btn('collageOpen', open ? 'Hide collage' : 'See collage so far', { cls: 'secondary wide' }) : ''}
+    ${open ? `<div class="collage" id="collage" data-owner="${owner}" data-key="${key}"><p class="muted">Making the collage…</p></div>
+      ${btn('saveCollage', 'Save or share', { cls: 'primary wide', extra: 'id="collage-save"', disabled: true })}` : ''}
+    ${key === '2027' ? (open ? '' : empty('Photos you add in 2027 show up here.'))
+    : photos.length ? `<div class="thumbs grid">${photos.map(thumb).join('')}</div>`
+      : empty(owner === me ? 'No photos yet.' : `${esc(personName(owner))} has no photos here yet.`, owner === me ? '<p class="hint">Open a goal and tap Add photo.</p><a class="btn secondary" href="#/goals">Open goals</a>' : '')}
+    ${left && key !== '2027' && key !== 'before' ? '<p class="hint">Photos of private goals stay on this phone and are left out of collages.</p>' : ''}`;
+}
+
+/* Draw the collage into the page once the screen is up. */
+async function showCollage() {
+  const box = $('#collage', view);
+  shownCollage = null;
+  if (!box) return;
+  const { owner, key } = box.dataset;
+  let made = null;
+  try { made = await Photos.collage(collageOf(owner, key)); } catch (error) { console.warn('Collage:', error.message); }
+  if (!box.isConnected) return;
+  if (!made) { box.innerHTML = '<p class="muted">The collage could not be made. Try again.</p>'; return; }
+  const name = personName(owner);
+  box.innerHTML = `<img src="${made.url}" alt="${esc(`${name}'s ${monthTitle(key)} collage`)}">`;
+  shownCollage = { blob: made.blob, name: `2027-collage-${name.replace(/[^A-Za-z0-9]+/g, '-') || owner}-${key}.jpg` };
+  $('#collage-save').disabled = false;
+}
+
+/* One photo, in the sheet. */
+function photoView() {
+  const p = Photos.get(ui.photo);
+  if (!p || p.gone) { ui.photo = null; return ''; }
+  if (openPhoto?.id !== p.id) {
+    openPhoto = null;
+    Photos.file(p.id).then((blob) => { if (blob && ui.photo === p.id) openPhoto = { id: p.id, blob }; }).catch(() => {});
+  }
+  const mine = p.owner === state.activeProfileId && canAddPhotos();
+  const seen = Photos.shared(p);
+  return `<header class="sheet-head"><div class="sheet-tools">${btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div>
+      <h2 id="sheet-title" tabindex="-1">${esc(photoTitle(p))}</h2><p class="flag">${esc(personName(p.owner))} · ${P27.formatDay(p.day)}</p></header>
+    <div class="sheet-body"><img class="photo-full" data-photo="${esc(p.id)}" width="${p.w}" height="${p.h}" alt="${esc(photoTitle(p))}">
+      <div class="buttons">${btn('savePhoto', 'Save or share', { arg: p.id })}${mine && seen ? btn('leaveOut', p.out ? 'Put back in collages' : 'Leave out of collages', { arg: p.id }) : ''}</div>
+      ${mine ? `${field('Date', 'photoDay', p.day, { type: 'date', max: entryDay(), 'data-change': 'photoDay', 'data-arg': p.id })}
+      ${btn('deletePhoto', 'Delete photo', { arg: p.id, cls: 'destructive' })}` : ''}</div>`;
 }
 
 /* Competition: built only from P27.summary, never from raw goals. */
@@ -1132,6 +1277,7 @@ function renderCompete() {
     <div class="versus">${sides.map(column).join('')}</div>
     ${Sync.on && !synced ? '<p class="hint"><a href="#/settings">Sign in</a> to compare two phones.</p>' : ''}
     <section class="card"><h2 class="label">Recently done</h2><div class="duo top">${sides.map(recent).join('')}</div></section>
+    ${photosCard()}
     ${more('compete', details)}`;
 }
 
@@ -1296,7 +1442,8 @@ function updateArea(goal) {
     ${target ? editLink('Set a target', target) : ''}
     ${startsOnTarget(goal) ? '<p class="muted">Already on target. Use Mark complete.</p>' : ''}
     ${warning(goal)}
-    ${done ? '' : `<div class="primary-control">${primaryControl(goal)}</div>`}`;
+    ${done ? '' : `<div class="primary-control">${primaryControl(goal)}</div>`}
+    ${photoStrip(goal)}`;
 }
 
 function stepsBlock(goal) {
@@ -1657,15 +1804,17 @@ function render() {
   if (blocked) return renderBlocked();
   const key = focusKey(document.activeElement);
   const inSheet = sheet.contains(document.activeElement);
-  const screen = { overview: renderOverview, goals: renderGoals, activity: renderActivity, settings: renderSettings, compete: renderCompete }[ui.page];
+  const screen = { overview: renderOverview, goals: renderGoals, activity: renderActivity, settings: renderSettings, compete: renderCompete, photos: renderPhotos }[ui.page];
   const screenKey = [ui.page, state.activeProfileId, Sync.person(), Sync.on && Sync.meta().mode].join('|');
   const restore = screenKey === viewKey ? keepDrafts(view) : null;
   view.innerHTML = screen();
   restore?.();
+  Photos.fill(view);
+  showCollage();
   viewKey = screenKey;
   view.dataset.page = ui.page;
   document.querySelectorAll('[data-nav]').forEach((a) => {
-    if (a.dataset.nav === (ui.page === 'compete' ? 'overview' : ui.page)) a.setAttribute('aria-current', 'page');
+    if (a.dataset.nav === ({ compete: 'overview', photos: 'activity' }[ui.page] || ui.page)) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
   });
   $('#sidebar-profile').innerHTML = profileMenu();
@@ -1678,7 +1827,10 @@ function render() {
 function renderSheet() {
   let html = '';
   let key = null;
-  if (ui.quick) {
+  if (ui.photo) {
+    key = `photo:${ui.photo}`;
+    html = photoView();
+  } else if (ui.quick) {
     key = `quick:${ui.quick.goalId || ''}`;
     html = quickView();
   } else if (ui.goalId) {
@@ -1706,6 +1858,7 @@ function renderSheet() {
   const restore = same ? keepDrafts(sheet) : null;
   sheet.innerHTML = html;
   restore?.();
+  Photos.fill(sheet);
   if (keep) sheet.append(toastBox);
   sheetKey = key;
   syncEditFields();
@@ -1739,8 +1892,8 @@ function renderBlocked() {
 /* ---------- Backup ---------- */
 
 /* Share sheet on touch devices (reliable in an installed iPhone app), otherwise a download. */
-async function saveFile(name, contents) {
-  const file = new File([contents], name, { type: 'application/json' });
+async function saveFile(name, contents, type = 'application/json') {
+  const file = new File([contents], name, { type });
   if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return true; } catch (error) { if (error.name === 'AbortError') return false; }
   }
@@ -1844,6 +1997,7 @@ async function importFile(input) {
 /* ---------- Actions ---------- */
 
 function closeSheet() {
+  if (ui.photo) { ui.photo = null; render(); return; }
   if (ui.quick) { ui.quick = null; ui.entryId = null; render(); return; }
   if (history.state?.inApp) history.back();
   else location.replace(`#/${ui.page}`);
@@ -1998,13 +2152,14 @@ const ACTIONS = {
   restore: (el) => change(el.dataset.id, (g) => { g.archived = false; }, 'Restored'),
   deleteGoal: async (el) => {
     const goal = findGoal(el.dataset.id);
-    const answer = await ask({ title: 'Delete permanently?', body: `"${goal.title}" and its history will be removed. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
+    const answer = await ask({ title: 'Delete permanently?', body: `"${goal.title}" and its history and photos will be removed. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
     if (answer !== 'ok') return;
     commit(() => {
       const owner = profile();
       owner.goals = owner.goals.filter((g) => g.id !== goal.id);
       owner.activity = owner.activity.filter((a) => a.goalId !== goal.id);
     });
+    Photos.remove(Photos.of(state.activeProfileId).filter((p) => p.goalId === goal.id).map((p) => p.id)).catch(() => {});
     render();
     report('Goal deleted');
   },
@@ -2062,6 +2217,28 @@ const ACTIONS = {
   },
   acceptPoints: async (el) => { const message = await Sync.respond(el.dataset.id, true); toast(message || 'Point values updated'); },
   declinePoints: async (el) => { const message = await Sync.respond(el.dataset.id, false); toast(message || 'Proposal removed'); },
+  addPhoto: (el) => { const input = $('#photo-file'); input.dataset.id = el.dataset.id; input.click(); },
+  photo: (el) => { ui.photo = el.dataset.arg; render(); },
+  photosOf: (el) => { ui.photosOf = el.dataset.arg; ui.collageOpen = false; render(); },
+  photosPage: (el) => { ui.photosPage = el.dataset.arg; ui.collageOpen = false; render(); },
+  openCollage: (el, event) => { event.preventDefault(); ui.photosPage = el.dataset.arg; location.hash = '#/photos'; },
+  collageOpen: () => { ui.collageOpen = !ui.collageOpen; render(); },
+  saveCollage: () => { if (shownCollage) saveFile(shownCollage.name, shownCollage.blob, 'image/jpeg'); },
+  savePhoto: (el) => { if (openPhoto?.id === el.dataset.arg) saveFile(`2027-photo-${Photos.get(openPhoto.id).day}.jpg`, openPhoto.blob, 'image/jpeg'); },
+  leaveOut: async (el) => {
+    const out = !Photos.get(el.dataset.arg).out;
+    await Photos.change(el.dataset.arg, { out });
+    render();
+    toast(out ? 'Left out of collages' : 'Back in collages');
+  },
+  deletePhoto: async (el) => {
+    const answer = await ask({ title: 'Delete this photo?', body: `It will be removed from the app${Sync.person() ? ' on both phones' : ''}. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
+    if (answer !== 'ok') return;
+    await Photos.remove([el.dataset.arg]);
+    ui.photo = null;
+    render();
+    toast('Photo deleted');
+  },
   exportOne: (el) => exportOne(el.dataset.arg),
   exportTakeover: () => saveFile(`project2027-before-sync-${today()}.json`, Store.latestBackup('takeover')),
   export: exportData,
@@ -2071,10 +2248,11 @@ const ACTIONS = {
   reset: async () => {
     for (;;) {
       const online = Sync.person() ? ' You will be signed out. The synced copy stays online.' : '';
-      const answer = await ask({ title: 'Reset all data?', body: `Both profiles, all progress and notes on this device will be erased. This cannot be undone.${online}`, requireText: 'RESET', buttons: [{ label: 'Export first', value: 'export' }, { label: 'Cancel', value: '' }, { label: 'Reset all data', value: 'ok', cls: 'danger-fill', needsText: true }] });
+      const answer = await ask({ title: 'Reset all data?', body: `Both profiles, all progress, notes and photos on this device will be erased. This cannot be undone.${online}`, requireText: 'RESET', buttons: [{ label: 'Export first', value: 'export' }, { label: 'Cancel', value: '' }, { label: 'Reset all data', value: 'ok', cls: 'danger-fill', needsText: true }] });
       if (answer === 'export') { await exportData(); continue; }
       if (answer !== 'ok') return;
       await Sync.forget(); // first, so the empty data is never uploaded
+      await Photos.clear().catch(() => {});
       if (commit(() => { state = P27.freshState(); })) {
         render();
         if (persisted && !Store.removeBackups()) toast('Data reset, but old backup copies could not be removed.');
@@ -2086,6 +2264,24 @@ const ACTIONS = {
 };
 
 const CHANGES = {
+  photoFile: async (el) => {
+    const files = [...el.files];
+    const goalId = el.dataset.id;
+    el.value = '';
+    if (!files.length || ui.addingPhoto) return;
+    ui.addingPhoto = true;
+    render();
+    const { added, failed, full } = await Photos.add(state.activeProfileId, goalId, entryDay(), files);
+    ui.addingPhoto = false;
+    render();
+    if (failed) toast(full ? 'This phone could not save the photo. It may be out of space.' : `${failed === 1 ? 'One photo' : `${failed} photos`} could not be read.`);
+    else toast(added.length === 1 ? 'Photo added' : `${added.length} photos added`, () => Photos.remove(added).then(render));
+  },
+  photoDay: async (el) => {
+    if (!P27.isDay(el.value) || el.value > entryDay() || el.value < '2000-01-01') { toast('Choose a day up to today.'); el.value = Photos.get(el.dataset.arg).day; return; }
+    await Photos.change(el.dataset.arg, { day: el.value });
+    toast('Date changed');
+  },
   status: (el) => { ui.status = el.value; ui.reorder = false; render(); },
   difficulty: (el) => { ui.difficulty = el.value; ui.reorder = false; render(); },
   category: (el) => { ui.category = el.value; ui.reorder = false; render(); },
@@ -2522,7 +2718,7 @@ sheet.addEventListener('cancel', (event) => { // e.g. a system back gesture
 
 /* ---------- Routing and boot ---------- */
 
-const PAGES = ['overview', 'goals', 'activity', 'settings', 'compete'];
+const PAGES = ['overview', 'goals', 'activity', 'settings', 'compete', 'photos'];
 let currentHash = null;
 
 async function route() {
@@ -2542,6 +2738,7 @@ async function route() {
   const [, page, goalId] = hash.split('/');
   const wasPage = ui.page;
   ui.quick = null;
+  ui.photo = null;
   ui.entryId = null;
   ui.calMonth = null;
   ui.dirty = false;
@@ -2559,6 +2756,7 @@ async function route() {
     if (ui.page !== wasPage) {
       ui.more = {};
       ui.limit = 10;
+      if (ui.page !== 'photos') Object.assign(ui, { photosOf: null, photosPage: null, collageOpen: false });
     }
     if (ui.pendingMore) ui.more[ui.pendingMore] = true;
     ui.pendingMore = null;
@@ -2609,6 +2807,11 @@ function boot() {
     refreshStatus,
     lockProfile,
     notify: toast,
+  });
+  Photos.init({
+    me: () => state.activeProfileId,
+    goals: goalsOf,
+    changed: () => { if (ui.photo && !Photos.get(ui.photo)) ui.photo = null; syncChanged(); },
   });
   lockProfile();
   navigator.storage?.persist?.().catch(() => {});

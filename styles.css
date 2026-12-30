@@ -313,6 +313,22 @@ dialog::backdrop { background: var(--scrim); }
 .password summary::-webkit-details-marker { display: none; }
 .password form { margin-top: 12px; }
 
+/* Photos */
+.photos > * + * { margin-top: 8px; }
+.thumbs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.thumbs.grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.thumbs.strip { display: flex; overflow-x: auto; padding: 3px; margin-left: -3px; margin-right: -3px; }
+.thumbs.strip .thumb { flex: 0 0 76px; }
+.thumb { display: block; padding: 0; min-width: 0; min-height: 0; aspect-ratio: 1; overflow: hidden; border-radius: var(--r-sm); background: var(--surface-2); }
+.thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+img[data-photo]:not([src]) { visibility: hidden; }
+.photos-card { display: block; text-decoration: none; }
+.photos-card > .thumbs { margin-top: 12px; }
+.ready { border-color: var(--accent); }
+.pager { display: flex; align-items: center; justify-content: space-between; }
+.collage img { display: block; width: 100%; height: auto; border-radius: var(--r-md); }
+.photo-full { display: block; width: auto; height: auto; max-width: 100%; max-height: 56vh; margin: 0 auto; border-radius: var(--r-md); }
+
 /* Floating things */
 .fab { position: fixed; z-index: 6; right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(var(--nav-h) + var(--safe-b) + 12px); width: 56px; height: 56px; border-radius: 50%; border: 0; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; cursor: pointer; }
 .toast { position: fixed; z-index: 20; left: 16px; right: 16px; bottom: calc(var(--nav-h) + var(--safe-b) + 76px); max-width: 420px; margin: 0 auto; display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 8px 8px 16px; min-height: 52px; background: var(--surface-2); border: 1px solid var(--border-control); border-radius: var(--r-md); font-size: .875rem; }
@@ -340,7 +356,7 @@ dialog::backdrop { background: var(--scrim); }
   .columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .single { max-width: 560px; }
   body:not(.blocked) main[data-page="goals"], body:not(.blocked) main[data-page="activity"] { --content-max: 784px; }
-  body:not(.blocked) main[data-page="settings"] { --content-max: 624px; }
+  body:not(.blocked) main[data-page="settings"], body:not(.blocked) main[data-page="photos"] { --content-max: 624px; }
   .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   [data-page="overview"] .page-head .profile-menu { display: none; }
   .insights { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }

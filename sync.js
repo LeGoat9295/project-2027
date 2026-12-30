@@ -202,6 +202,7 @@ const Sync = (() => {
   async function cycle(task) {
     try { await task(); } catch (error) { if (error.kind) fail(error); else fail(Object.assign(error, { kind: 'problem' })); }
     hooks.refreshStatus();
+    Photos.sync(); // after the goals, because the server checks each photo's goal
   }
 
   /* Check the server, then send anything waiting. */
@@ -320,8 +321,9 @@ const Sync = (() => {
   async function signOut() {
     generation++;
     clearTimeout(timer);
-    const { deviceId: id, needsMerge } = meta();
+    const { deviceId: id, needsMerge, person: who } = meta();
     Store.saveMeta({ deviceId: id, needsMerge });
+    Photos.signedOut(who).catch(() => {});
     await dropSession();
     hooks.changed();
   }
@@ -362,6 +364,32 @@ const Sync = (() => {
     return message;
   });
 
+  /* ---------- Photos: the calls photos.js uses. Files live at <person>/<photo id>.jpg ---------- */
+
+  const BUCKET = 'p27-photos';
+  async function storage(task) {
+    await session();
+    const { data, error } = await task((await connect()).storage.from(BUCKET));
+    if (error) throw Object.assign(failure(error), { status: Number(error.statusCode || error.status) || 0 });
+    return data;
+  }
+  const photos = {
+    device: deviceId,
+    list: async () => { await session(); return rpc('p27_photo_list'); },
+    save: (device, p) => rpc('p27_photo_save', { p_device: device, p_photo: p.id, p_goal: p.goalId, p_day: p.day, p_width: p.w, p_height: p.h, p_out: p.out }),
+    remove: (device, id, forever) => rpc('p27_photo_remove', { p_device: device, p_photo: id, p_forever: forever }),
+    upload: (path, blob) => storage((s) => s.upload(path, blob, { contentType: 'image/jpeg', cacheControl: '0' }))
+      .catch((error) => { if (error.status !== 409 && !/already exists/i.test(error.message)) throw error; }),
+    erase: (path) => storage((s) => s.remove([path])),
+    /* null when the picture is not there (yet). */
+    download: async (path) => {
+      try { return await (await storage((s) => s.download(path))).arrayBuffer(); } catch (error) {
+        if (error.kind === 'problem') return null;
+        throw error;
+      }
+    },
+  };
+
   const propose = (points) => call('p27_propose', { p_easy: points.easy, p_medium: points.medium, p_hard: points.hard });
   const respond = (id, accept) => call('p27_respond', { p_id: id, p_accept: accept });
 
@@ -395,6 +423,6 @@ const Sync = (() => {
 
   return {
     on: config.on, error: config.error || '', init, person, other, meta, status, changed, now, signIn, signOut, forget,
-    takeOver, viewOnly, changePassword, propose, respond, sides,
+    takeOver, viewOnly, changePassword, propose, respond, sides, photos,
   };
 })();

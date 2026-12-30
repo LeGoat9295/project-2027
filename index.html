@@ -37,9 +37,12 @@
   <dialog id="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-modal="true"></dialog>
   <div id="toast" class="toast" role="status"></div>
   <p id="announce" class="sr-only" aria-live="polite"></p>
+  <!-- Outside the screens, so a redraw while the photo picker is open cannot lose the choice. -->
+  <input type="file" id="photo-file" accept="image/*" multiple data-change="photoFile" aria-label="Choose photos" hidden>
   <script src="config.js"></script>
   <script src="goals.js"></script>
   <script src="sync.js"></script>
+  <script src="photos.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
