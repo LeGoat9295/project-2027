@@ -3,7 +3,7 @@
 'use strict';
 
 const P27 = (() => {
-  const SCHEMA_VERSION = 4;
+  const SCHEMA_VERSION = 5;
   const APP_ID = 'project-2027';
   const YEAR_START = '2027-01-01';
   const YEAR_END = '2027-12-31';
@@ -73,7 +73,8 @@ const P27 = (() => {
     };
   }
 
-  const newProfile = (id, name, goals) => ({ id, name, goals, activity: [], reviews: {} });
+  const noSteps = () => ({ day: '', items: [], goals: [], ideas: [] });
+  const newProfile = (id, name, goals) => ({ id, name, goals, activity: [], reviews: {}, steps: noSteps() });
 
   const freshState = () => ({
     app: APP_ID,
@@ -574,6 +575,222 @@ const P27 = (() => {
     return trackedPerformance(goal);
   }
 
+  /* ---------- Steps for today ----------
+     Kept on this device only: never in summary(), syncPayload(), Activity or points.
+     profile.steps = { day, items, goals: when each was last suggested, ideas: when shown and whether ticked } */
+
+  const MAX_STEPS = 5;
+  const DAILY_PICKS = 3;
+  const MAX_IDEA_HISTORY = 4000;
+
+  const mix = (value) => { // a stable shuffle: the same text always gives the same number
+    let h = 2166136261;
+    for (let i = 0; i < value.length; i++) h = Math.imul(h ^ value.charCodeAt(i), 16777619);
+    h = Math.imul(h ^ (h >>> 16), 2246822507);
+    return (h ^ (h >>> 13)) >>> 0;
+  };
+  const goalAlive = (goal) => !!goal && !goal.archived && goal.status !== 'completed';
+  // Daily check-in habits are already in the Today list once 2027 starts.
+  const canSuggest = (goal, day) => goalAlive(goal)
+    && (!hasCheckins(goal) || day < YEAR_START || (goal.type === 'habit' && goal.config.frequency === 'weekly'));
+
+  /* Today's list. A goal that is done, archived or deleted takes its unticked steps with it. */
+  function todaysSteps(profile, day) {
+    if (profile.steps.day !== day) return [];
+    return profile.steps.items.filter((item) => item.kind === 'own' || item.done || goalAlive(profile.goals.find((g) => g.id === item.goalId)));
+  }
+
+  const ideaRecord = (steps, goalId, ideaId) => steps.ideas.find((r) => r.goalId === goalId && r.ideaId === ideaId);
+  const suggestedOn = (steps, goalId) => steps.goals.find((r) => r.id === goalId)?.day || '';
+
+  function markShown(steps, goalId, ideaId, day) {
+    const goal = steps.goals.find((r) => r.id === goalId);
+    if (goal) goal.day = day; else steps.goals.push({ id: goalId, day });
+    const idea = ideaRecord(steps, goalId, ideaId);
+    if (idea) idea.day = day; else steps.ideas.push({ goalId, ideaId, day, done: false });
+  }
+
+  function shownToday(profile, day) {
+    const ids = new Set();
+    const texts = new Set(profile.steps.day === day ? profile.steps.items.map((i) => i.text) : []);
+    for (const record of profile.steps.ideas) {
+      if (record.day !== day) continue;
+      ids.add(record.ideaId);
+      const goal = profile.goals.find((g) => g.id === record.goalId);
+      const idea = goal && P27Ideas.forGoal(goal).find((i) => i.id === record.ideaId);
+      if (idea) texts.add(idea.text);
+    }
+    return { ids, texts };
+  }
+
+  /* The goal's idea shown longest ago (never shown first). A ticked one-time idea never returns. */
+  function nextIdea(steps, goal, shown) {
+    const last = (idea) => ideaRecord(steps, goal.id, idea.id)?.day || '';
+    return P27Ideas.forGoal(goal)
+      .filter((i) => !(ideaRecord(steps, goal.id, i.id)?.done && !i.repeat) && !shown.ids.has(i.id) && !shown.texts.has(i.text))
+      .sort((a, b) => last(a).localeCompare(last(b)))[0];
+  }
+
+  /* Waiting longest first; goals waiting equally long are shuffled by person and day. */
+  const suggestOrder = (profile, day) => profile.goals.filter((g) => canSuggest(g, day))
+    .sort((a, b) => suggestedOn(profile.steps, a.id).localeCompare(suggestedOn(profile.steps, b.id))
+      || mix(`${a.id} ${profile.id} ${day}`) - mix(`${b.id} ${profile.id} ${day}`));
+
+  const stepFrom = (goal, idea, kind) => ({ id: newId('s'), goalId: goal.id, ideaId: idea.id, text: idea.text, kind, done: false });
+
+  /* New picks are due on a new day, or when a restore or takeover replaced every goal they came from. */
+  function needsPicks(profile, day) {
+    const { steps, goals } = profile;
+    return steps.day !== day || (steps.items.length > 0 && steps.items.every((i) => i.goalId !== null && !goals.some((g) => g.id === i.goalId)));
+  }
+
+  /* Today's suggestions: different goals and topics, the goals waiting longest first; difficulty only
+     breaks ties between equal waits. One pinned goal may lead the list, but not one whose topic a pin
+     had on the previous list. Returns the new step data, or null if there is nothing. */
+  function pickSteps(profile, day) {
+    const known = new Set(profile.goals.map((g) => g.id));
+    const next = {
+      day, items: [],
+      goals: profile.steps.goals.filter((r) => known.has(r.id)).map((r) => ({ ...r })),
+      ideas: profile.steps.ideas.filter((r) => known.has(r.goalId)).map((r) => ({ ...r })),
+    };
+    const view = { ...profile, steps: next };
+    const order = suggestOrder(view, day);
+    const lastList = next.goals.reduce((latest, r) => (r.day < day && r.day > latest ? r.day : latest), '');
+    const resting = new Set(profile.goals.filter((g) => g.pinned && lastList && suggestedOn(next, g.id) === lastList)
+      .map((g) => P27Ideas.topicFor(g)));
+    const picked = [];
+    while (next.items.length < DAILY_PICKS) {
+      const shown = shownToday(view, day);
+      const fits = order
+        .filter((g) => !picked.some((p) => p === g || (p.pinned && g.pinned) || P27Ideas.topicFor(p) === P27Ideas.topicFor(g)))
+        .map((goal) => ({ goal, waited: suggestedOn(view.steps, goal.id), idea: nextIdea(next, goal, shown) }))
+        .filter((f) => f.idea);
+      if (!fits.length) break;
+      const others = fits.filter((f) => !f.goal.pinned);
+      // A resting pin is used only when nothing else can fill the place.
+      const choice = fits.find((f) => f.goal.pinned && !resting.has(P27Ideas.topicFor(f.goal)))
+        || others.find((f) => f.waited === others[0].waited && !picked.some((p) => p.difficulty === f.goal.difficulty))
+        || others[0] || fits[0];
+      picked.push(choice.goal);
+      next.items.push(stepFrom(choice.goal, choice.idea, 'app'));
+      markShown(next, choice.goal.id, choice.idea.id, day);
+    }
+    // Keep the history bounded: the oldest ideas that were never ticked go first.
+    if (next.ideas.length > MAX_IDEA_HISTORY) {
+      next.ideas = next.ideas.sort((a, b) => Number(b.done) - Number(a.done) || b.day.localeCompare(a.day)).slice(0, MAX_IDEA_HISTORY);
+    }
+    return next.items.length ? next : null;
+  }
+
+  /* What Swap would put in this step's place, or null. */
+  function swapFor(profile, itemId, day) {
+    const items = todaysSteps(profile, day);
+    const item = items.find((i) => i.id === itemId);
+    if (!item || item.done || item.kind === 'own') return null;
+    const others = items.filter((i) => i !== item).map((i) => profile.goals.find((g) => g.id === i.goalId)).filter(Boolean);
+    const shown = shownToday(profile, day);
+    // Lower is better: a goal not on the list, then not this goal, a new topic, no second pinned goal.
+    const rank = (g) => [others.includes(g), g.id === item.goalId, others.some((o) => P27Ideas.topicFor(o) === P27Ideas.topicFor(g)), g.pinned && others.some((o) => o.pinned)]
+      .reduce((n, worse) => n * 2 + Number(worse), 0);
+    return suggestOrder(profile, day)
+      .sort((a, b) => rank(a) - rank(b))
+      .map((goal) => ({ goal, idea: nextIdea(profile.steps, goal, shown) }))
+      .find((f) => f.idea) || null;
+  }
+
+  /* Up to five ideas for one goal's screen. `item` is set for those already on today's list. */
+  function ideasFor(profile, goal, day) {
+    const listed = todaysSteps(profile, day).filter((i) => i.goalId === goal.id);
+    return P27Ideas.forGoal(goal)
+      .map((idea) => ({ ...idea, item: listed.find((i) => i.ideaId === idea.id) || null, ticked: !!ideaRecord(profile.steps, goal.id, idea.id)?.done }))
+      .filter((i) => i.item || i.repeat || !i.ticked)
+      .sort((a, b) => Number(!a.item && a.ticked) - Number(!b.item && b.ticked))
+      .slice(0, 5);
+  }
+
+  /* The changes below alter `profile` and return what undoStep needs, or null if nothing was done. */
+  function openDay(profile, day) {
+    profile.steps.items = todaysSteps(profile, day);
+    profile.steps.day = day;
+    return profile.steps;
+  }
+
+  /* An own step or a chosen idea takes the lowest unticked suggestion's place, else goes last. */
+  function placeStep(profile, day, added) {
+    const steps = openDay(profile, day);
+    if (steps.items.length >= MAX_STEPS) return null;
+    let at = steps.items.map((i) => i.kind === 'app' && !i.done).lastIndexOf(true);
+    const removed = at < 0 ? null : steps.items[at];
+    if (at < 0) at = steps.items.length;
+    steps.items.splice(at, removed ? 1 : 0, added);
+    return { type: 'replace', day, added, removed, at };
+  }
+
+  const addOwnStep = (profile, day, words) => placeStep(profile, day, { id: newId('s'), goalId: null, ideaId: '', text: words, kind: 'own', done: false });
+
+  function addIdeaStep(profile, day, goalId, ideaId) {
+    const goal = profile.goals.find((g) => g.id === goalId);
+    const idea = goalAlive(goal) && ideasFor(profile, goal, day).find((i) => i.id === ideaId && !i.item);
+    const result = idea ? placeStep(profile, day, stepFrom(goal, idea, 'goal')) : null;
+    if (result) markShown(profile.steps, goalId, ideaId, day);
+    return result;
+  }
+
+  function swapStep(profile, day, itemId) {
+    const fit = swapFor(profile, itemId, day);
+    if (!fit) return null;
+    const steps = openDay(profile, day);
+    const at = steps.items.findIndex((i) => i.id === itemId);
+    const removed = steps.items[at];
+    const added = stepFrom(fit.goal, fit.idea, 'app');
+    steps.items[at] = added;
+    markShown(steps, fit.goal.id, fit.idea.id, day);
+    return { type: 'replace', day, added, removed, at };
+  }
+
+  function setStepDone(steps, item, done) {
+    item.done = done;
+    if (item.goalId === null) return;
+    const record = ideaRecord(steps, item.goalId, item.ideaId);
+    if (record) record.done = done;
+    else steps.ideas.push({ goalId: item.goalId, ideaId: item.ideaId, day: steps.day, done });
+  }
+
+  function tickStep(profile, day, itemId) {
+    const steps = openDay(profile, day);
+    const item = steps.items.find((i) => i.id === itemId);
+    if (!item) return null;
+    setStepDone(steps, item, !item.done);
+    return { type: 'tick', day, id: itemId, done: item.done };
+  }
+
+  function dropStep(profile, day, itemId) {
+    const steps = openDay(profile, day);
+    const at = steps.items.findIndex((i) => i.id === itemId && i.kind === 'own');
+    return at < 0 ? null : { type: 'drop', day, removed: steps.items.splice(at, 1)[0], at };
+  }
+
+  /* Reverses one change and nothing else. False when later changes make that impossible. */
+  function undoStep(profile, day, change) {
+    const { steps } = profile;
+    if (change.day !== day || steps.day !== day) return false;
+    if (change.type === 'tick') {
+      const item = steps.items.find((i) => i.id === change.id);
+      if (!item || item.done !== change.done) return false;
+      setStepDone(steps, item, !change.done);
+    } else if (change.type === 'replace') {
+      const at = steps.items.findIndex((i) => i.id === change.added.id);
+      if (at < 0 || steps.items[at].done) return false;
+      if (change.removed && !steps.items.some((i) => i.id === change.removed.id)) steps.items[at] = change.removed;
+      else steps.items.splice(at, 1);
+    } else {
+      if (steps.items.length >= MAX_STEPS || steps.items.some((i) => i.id === change.removed.id)) return false;
+      steps.items.splice(change.at, 0, change.removed);
+    }
+    return true;
+  }
+
   /* ---------- Validation ----------
      Each checker throws with the path of the first problem. Unknown keys are rejected,
      so nothing unexpected is ever stored. Used on load, on every save and on import. */
@@ -651,7 +868,20 @@ const P27 = (() => {
       review(value, `${p}.${key}`);
     }
   };
-  const profile = object({ id: oneOf('p1', 'p2'), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews });
+  const stepShape = object({ id, goalId: nullable(id), ideaId: text(40), text: text(200), kind: oneOf('app', 'goal', 'own'), done: bool });
+  const stepItem = (v, p) => {
+    stepShape(v, p);
+    if (!v.text.trim()) bad(`${p}.text`, 'is empty');
+    if ((v.kind === 'own') !== (v.goalId === null)) bad(`${p}.goalId`, 'does not match the kind of step');
+    if (v.kind === 'own' && v.text.length > 80) bad(`${p}.text`, 'expected text up to 80 characters');
+  };
+  const steps = object({
+    day: optionalDay,
+    items: list(stepItem, MAX_STEPS),
+    goals: list(object({ id, day }), 500),
+    ideas: list(object({ goalId: id, ideaId: text(40), day, done: bool }), MAX_IDEA_HISTORY, (e) => `${e.goalId} ${e.ideaId}`),
+  });
+  const profile = object({ id: oneOf('p1', 'p2'), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews, steps });
   const points = integer(0, MAX_POINTS);
   const stateShape = object({
     app: oneOf(APP_ID),
@@ -710,6 +940,12 @@ const P27 = (() => {
       data.schemaVersion = 4;
       return data;
     },
+    // 4 to 5: each profile gets an empty list of steps for today. Nothing else changes.
+    4: (data) => {
+      for (const owner of Array.isArray(data.profiles) ? data.profiles : []) if (owner) owner.steps ??= noSteps();
+      data.schemaVersion = 5;
+      return data;
+    },
   };
   function migrate(data) {
     let result = data;
@@ -729,5 +965,6 @@ const P27 = (() => {
     templateOf, latestFirst, latest, currentEntry, earnings, roundsIn2027, scoringAverage, formatAverage,
     measure, targetText, bodyMetrics, habitStats, progress, score, validate, migrate, num, money,
     syncPayload, mergeSynced, keepPrivate, remoteSide, untouched, hasProgress,
+    MAX_STEPS, todaysSteps, needsPicks, pickSteps, swapFor, ideasFor, addOwnStep, addIdeaStep, swapStep, tickStep, dropStep, undoStep,
   };
 })();

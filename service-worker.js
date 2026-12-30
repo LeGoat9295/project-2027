@@ -4,9 +4,9 @@
 'use strict';
 
 const PREFIX = 'project2027-';
-const VERSION = `${PREFIX}v10`;
+const VERSION = `${PREFIX}v11`;
 const SHELL = [
-  './', 'styles.css', 'config.js', 'goals.js', 'sync.js', 'photos.js', 'app.js', 'manifest.json', 'vendor/supabase.js',
+  './', 'styles.css', 'config.js', 'goals.js', 'ideas.js', 'sync.js', 'photos.js', 'app.js', 'manifest.json', 'vendor/supabase.js',
   'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 

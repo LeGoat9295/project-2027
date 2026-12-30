@@ -145,6 +145,17 @@ form.card > * + * { margin-top: 0; }
 .row-text { display: flex; flex-direction: column; min-width: 0; }
 .row-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .row-sub { font-size: .8125rem; color: var(--text-muted); }
+.rows > .done .row-title { color: var(--text-muted); text-decoration: line-through; }
+.today .row-title, .step .row-sub { overflow-wrap: anywhere; }
+.step .row-title { display: block; } /* a step is read in full */
+.today > .btn { display: flex; width: max-content; max-width: 100%; }
+.step .icon-btn { flex: none; color: var(--text-muted); }
+.step-space { flex: none; width: 44px; }
+.ideas li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.ideas li > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.ideas .btn, .ideas .added { flex: none; }
+.ideas .added { display: flex; align-items: center; min-height: 44px; }
+@media (max-width: 339px) { .ideas li { flex-direction: column; align-items: stretch; } }
 .row-metric { font-size: .875rem; color: var(--text-muted); text-align: right; max-width: 9.5em; }
 .overdue { color: var(--error); font-weight: 650; }
 .search { display: flex; gap: 8px; }

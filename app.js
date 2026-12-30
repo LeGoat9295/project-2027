@@ -124,7 +124,7 @@ const ui = {
   page: 'overview', goalId: null, quick: null, editing: false, dirty: false, entryId: null, calMonth: null,
   search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
   more: {}, pendingMore: null, focus: null, timeline: 'all', limit: 10, reviewMonth: null, showAllToday: false, importError: '',
-  photo: null, photosOf: null, photosPage: null, collageOpen: false,
+  photo: null, photosOf: null, photosPage: null, collageOpen: false, addingStep: false,
   authError: '', authBusy: false, passwordOpen: false, passwordNote: '',
 };
 
@@ -137,8 +137,9 @@ const points = () => state.settings.points;
 const defaultPointsText = P27.DIFFICULTIES.map((d) => P27.DEFAULT_POINTS[d]).join('/');
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
-/* Apply a change and save it. Returns false if the change was not kept. */
-function commit(change) {
+/* Apply a change and save it. Returns false if the change was not kept.
+   `publish` is false for what never leaves this device, so sync is not woken. */
+function commit(change, publish = true) {
   const before = JSON.stringify(state);
   change(state);
   const result = Store.save(state);
@@ -155,7 +156,7 @@ function commit(change) {
   }
   persisted = result === 'ok';
   $('#banner').hidden = result !== 'failed';
-  Sync.changed();
+  if (publish) Sync.changed();
   return true;
 }
 
@@ -287,6 +288,44 @@ function undo({ profileId, goalId, before, after }) {
     owner.activity = owner.activity.filter((a) => a.goalId !== goalId).concat(nextActivity);
   });
   if (kept) report('Undone');
+  render();
+}
+
+/* ---------- Steps for today: never in Activity, points or sync ---------- */
+
+/* A phone that only looks has no steps of its own. */
+const stepsOff = () => P27.yearInfo(today()).after || (!!Sync.person() && Sync.meta().mode === 'viewing');
+
+const keepSteps = (owner, steps) => commit((s) => { s.profiles.find((p) => p.id === owner).steps = steps; }, false);
+
+/* The first screen of a day picks its suggestions, which are then saved and stay put. */
+function ensureSteps() {
+  if (stepsOff() || Store.stale() || !P27.needsPicks(profile(), today())) return; // a stale tab reloads first
+  const picked = P27.pickSteps(profile(), today());
+  if (picked) keepSteps(state.activeProfileId, picked);
+}
+
+/* Make one change to today's list and offer Undo. Returns what was done, or null. */
+function editSteps(message, mutate) {
+  if (Store.stale()) reload();
+  if (blocked) return null;
+  ensureSteps(); // the day may have changed under an open screen
+  const owner = state.activeProfileId;
+  const day = today();
+  const draft = clone(profile());
+  const done = mutate(draft, day);
+  if (!done || !keepSteps(owner, draft.steps)) { render(); return null; }
+  report(typeof message === 'function' ? message(done) : message, () => undoSteps(owner, done));
+  render();
+  return done;
+}
+
+function undoSteps(owner, done) {
+  if (Store.stale()) reload();
+  if (blocked) return;
+  const draft = clone(state.profiles.find((p) => p.id === owner));
+  if (!P27.undoStep(draft, today(), done)) { toast("Couldn't undo: this has changed since. Nothing was changed."); return; }
+  if (keepSteps(owner, draft.steps)) report('Undone');
   render();
 }
 
@@ -444,6 +483,7 @@ const ICONS = {
   activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
   alert: '<path d="M12 4l9 16H3zM12 10v4M12 17h.01"/>',
   dots: '<path d="M5 12h.01M12 12h.01M19 12h.01"/>',
+  swap: '<path d="M4 8h15l-4-4M20 16H5l4 4"/>',
 };
 const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 
@@ -742,31 +782,63 @@ function setupLinks() {
   return links;
 }
 
+function stepRow(item) {
+  const goal = item.goalId ? findGoal(item.goalId) : null;
+  const text = `<span class="row-text"><span class="row-title">${esc(item.text)}</span>${goal ? `<span class="row-sub">${esc(goal.title)}</span>` : ''}</span>`;
+  let tool = '';
+  if (!item.done && item.kind === 'own') tool = btn('dropStep', icon('x'), { id: item.id, cls: 'ghost icon-btn', aria: `Delete step: ${item.text}` });
+  else if (!item.done && P27.swapFor(profile(), item.id, today())) tool = btn('swapStep', icon('swap'), { id: item.id, cls: 'ghost icon-btn', aria: `Swap step: ${item.text}` });
+  return `<li class="row step${item.done ? ' done' : ''}">${goal ? `<a class="row-main" href="#/goal/${esc(goal.id)}">${text}</a>` : `<div class="row-main">${text}</div>`}
+    ${tool || '<span class="step-space"></span>'}${btn('tickStep', icon('check'), { id: item.id, cls: `check${item.done ? ' on' : ''}`, aria: `Done: ${item.text}`, extra: `aria-pressed="${item.done}"` })}</li>`;
+}
+
+/* "Add a step", or its one field once tapped. */
+function addStepControl(count) {
+  if (count >= P27.MAX_STEPS) return '';
+  if (!ui.addingStep) return btn('addStep', `${icon('plus')} Add a step`, { cls: 'ghost', extra: 'id="add-step"' });
+  return `<form data-form="ownStep" class="inline-form" novalidate>${field('Your step', 'own', '', { maxlength: 80, autocomplete: 'off', enterkeyhint: 'done' })}<button class="btn secondary">Add</button></form>`;
+}
+
 function todaySection() {
   const day = today();
   const year = P27.yearInfo(day);
   const none = { html: '', listed: [] };
   if (year.after) return none;
+  const editable = !stepsOff();
+  const steps = editable ? P27.todaysSteps(profile(), day) : [];
   const habits = activeGoals().filter((g) => P27.hasCheckins(g) && g.status !== 'completed');
-  if (year.before) {
-    const links = setupLinks();
-    if (!habits.length && !links.length) return none;
-    return { html: section('Today', `${habits.length ? '<p class="muted">Habits start Jan 1.</p>' : ''}${links.length ? more('setup', `<ul class="links">${links.join('')}</ul>`, `Optional setup (${links.length})`) : ''}`), listed: [] };
-  }
-  if (!habits.length) return none;
-  const due = habits.filter((g) => {
+  const due = year.before ? [] : habits.filter((g) => {
     const s = P27.habitStats(g, day);
     return g.checkins.includes(day) || !(s.weekly && s.weekCount >= s.weekNeed);
   });
-  const allDone = due.every((g) => g.checkins.includes(day));
+  const links = year.before ? setupLinks() : [];
+  if (!editable && !habits.length && !links.length) return none;
   const shown = ui.showAllToday ? due : due.slice(0, 5);
-  const list = shown.map((g) => {
+  const list = steps.map(stepRow).join('') + shown.map((g) => {
     const s = P27.habitStats(g, day);
-    return `<li class="row"><a class="row-main" href="#/goal/${esc(g.id)}">
+    return `<li class="row${g.checkins.includes(day) ? ' done' : ''}"><a class="row-main" href="#/goal/${esc(g.id)}">
       <span class="row-text"><span class="row-title">${esc(g.title)}</span>${s.weekly ? `<span class="row-sub">${weekText(s)}</span>` : ''}</span></a>${checkButton(g)}</li>`;
   }).join('');
-  return { html: section('Today', `${allDone ? '<p class="muted">All done today.</p>' : ''}<ul class="rows">${list}</ul>
-    ${due.length > 5 ? btn('showAllToday', ui.showAllToday ? 'Show fewer' : `Show all (${due.length})`, { cls: 'ghost' }) : ''}`), listed: shown.map((g) => g.id) };
+  const allDone = (steps.length > 0 || (!year.before && habits.length > 0)) && steps.every((i) => i.done) && due.every((g) => g.checkins.includes(day));
+  return {
+    html: section('Today', `${allDone ? '<p class="muted">All done today.</p>' : ''}${list ? `<ul class="rows">${list}</ul>` : ''}
+      ${due.length > 5 ? btn('showAllToday', ui.showAllToday ? 'Show fewer' : `Show all (${due.length})`, { cls: 'ghost' }) : ''}
+      ${editable ? addStepControl(steps.length) : ''}
+      ${year.before && habits.length ? '<p class="muted">Habits start Jan 1.</p>' : ''}
+      ${links.length ? more('setup', `<ul class="links">${links.join('')}</ul>`, `Optional setup (${links.length})`) : ''}`, 'today'),
+    listed: shown.map((g) => g.id),
+  };
+}
+
+/* A goal's own ideas, on its screen. */
+function ideasBlock(goal) {
+  if (stepsOff() || goal.archived || goal.status === 'completed') return '';
+  const ideas = P27.ideasFor(profile(), goal, today());
+  if (!ideas.length) return '';
+  const full = P27.todaysSteps(profile(), today()).length >= P27.MAX_STEPS;
+  const list = ideas.map((i) => `<li><span>${esc(i.text)}</span>${i.item ? '<span class="muted added">Added</span>'
+    : btn('addIdea', 'Add to today', { id: goal.id, arg: i.id, aria: `Add to today: ${i.text}`, disabled: full })}</li>`).join('');
+  return more('ideas', `${full && ideas.some((i) => !i.item) ? '<p class="muted">Today is full.</p>' : ''}<ul class="ideas">${list}</ul>`, 'Ideas for today');
 }
 
 function versusRow() {
@@ -1662,6 +1734,7 @@ function detailView(goal) {
     </header>
     <div class="sheet-body">
       ${updateArea(goal)}
+      ${ideasBlock(goal)}
       ${more('goal', body)}
     </div>
     <footer class="sheet-foot">${done ? `<span class="done-on">${icon('check')} Done ${short(goal.completedAt)}</span>${btn('reopen', 'Reopen', { id: goal.id })}`
@@ -1801,6 +1874,8 @@ function keepDrafts(root) {
 }
 
 function render() {
+  if (blocked) return renderBlocked();
+  ensureSteps();
   if (blocked) return renderBlocked();
   const key = focusKey(document.activeElement);
   const inSheet = sheet.contains(document.activeElement);
@@ -1979,9 +2054,11 @@ async function importFile(input) {
     let kept = 0;
     const safe = (p) => {
       const rows = p.id === Sync.person() ? (Sync.meta().remote?.goals || []).filter((g) => g.person === p.id) : [];
-      const result = P27.keepPrivate(p, state.profiles.find((x) => x.id === p.id), rows);
+      const current = state.profiles.find((x) => x.id === p.id);
+      const result = P27.keepPrivate(p, current, rows);
       kept += result.kept;
-      return result.profile;
+      // Today's picks hold through a restore.
+      return current.steps.day === today() ? { ...result.profile, steps: current.steps } : result.profile;
     };
     const next = !target
       ? { ...backup.data, profiles: backup.data.profiles.map(safe) }
@@ -2053,7 +2130,7 @@ function lockProfile() {
 
 /* Filters and view state belong to one person. */
 function resetViews() {
-  Object.assign(ui, { search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showAllToday: false, reviewMonth: null });
+  Object.assign(ui, { addingStep: false, search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showAllToday: false, reviewMonth: null });
 }
 
 function refreshStatus() {
@@ -2195,6 +2272,26 @@ const ACTIONS = {
   moveDown: (el) => moveGoal(el.dataset.id, 1),
   toggleArchived: () => { ui.showArchived = !ui.showArchived; render(); },
   showAllToday: () => { ui.showAllToday = !ui.showAllToday; render(); },
+  tickStep: (el) => editSteps((done) => (done.done ? 'Step done' : 'Step not done'), (p, day) => P27.tickStep(p, day, el.dataset.id)),
+  swapStep: (el) => {
+    const done = editSteps('Step swapped', (p, day) => P27.swapStep(p, day, el.dataset.id));
+    if (done) focusStep(done.added.id, 'swapStep');
+  },
+  dropStep: (el) => {
+    const rows = [...el.closest('ul').children];
+    const at = rows.indexOf(el.closest('li'));
+    if (!editSteps('Step deleted', (p, day) => P27.dropStep(p, day, el.dataset.id))) return;
+    const left = [...view.querySelectorAll('.today .rows > li')];
+    (left[at]?.querySelector('.check') || left[at - 1]?.querySelector('.check') || $('#add-step'))?.focus();
+  },
+  addStep: () => { ui.addingStep = true; render(); $('form[data-form="ownStep"] input', view)?.focus(); },
+  addIdea: (el) => {
+    const buttons = [...sheet.querySelectorAll('[data-act="addIdea"]')];
+    const following = buttons.slice(buttons.indexOf(el) + 1).map((b) => b.dataset.arg);
+    if (!editSteps('Added to today', (p, day) => P27.addIdeaStep(p, day, el.dataset.id, el.dataset.arg))) return;
+    const next = following.map((arg) => $(`[data-act="addIdea"][data-arg="${CSS.escape(arg)}"]:not([disabled])`, sheet)).find(Boolean);
+    (next || $('#more-ideas', sheet))?.focus();
+  },
   timeline: (el) => { ui.timeline = el.dataset.arg; ui.limit = 10; render(); },
   more: () => { ui.limit += 30; render(); },
   deleteNote: (el) => change(null, (_, owner) => { owner.activity = owner.activity.filter((a) => a.id !== el.dataset.id); }, 'Note deleted'),
@@ -2325,6 +2422,14 @@ function saveStartOnly(form, goal) {
 
 /* Forms return false when a field is invalid. */
 const FORMS = {
+  ownStep: (form) => {
+    const words = form.elements.own.value.trim();
+    if (!words) return fieldError(form, 'own', 'Type a step.');
+    ui.addingStep = false;
+    const done = editSteps('Step added', (p, day) => P27.addOwnStep(p, day, words));
+    if (done) ($('#add-step') || $(`[data-act="tickStep"][data-id="${done.added.id}"]`, view))?.focus();
+    return false;
+  },
   value: (form, goal) => {
     if (isBlank(form, 'value') && !isBlank(form, 'start')) return saveStartOnly(form, goal);
     const value = readNumber(form, 'value', { required: true });
@@ -2630,6 +2735,26 @@ function saveGoal(form) {
   return false;
 }
 
+/* After a swap: the new step's own swap button, else its circle. */
+const focusStep = (itemId, act) => ($(`[data-act="${act}"][data-id="${itemId}"]`, view) || $(`[data-act="tickStep"][data-id="${itemId}"]`, view))?.focus();
+
+/* Leaving "Your step" empty closes it. */
+function closeStepField(focusButton) {
+  ui.addingStep = false;
+  render();
+  if (focusButton) $('#add-step')?.focus();
+}
+document.addEventListener('mousedown', (event) => { // keep the field focused while "Add" is pressed
+  if (event.target.closest('form[data-form="ownStep"] button')) event.preventDefault();
+});
+document.addEventListener('focusout', (event) => {
+  const form = event.target.closest?.('form[data-form="ownStep"]');
+  if (!form) return;
+  const input = form.elements.own;
+  // Waits out the tap that moved focus, and ignores a redraw or a switch to another app.
+  setTimeout(() => { if (input.isConnected && ui.addingStep && !input.value.trim() && !form.contains(document.activeElement)) closeStepField(false); }, 200);
+});
+
 /* ---------- Events ---------- */
 
 document.addEventListener('click', (event) => {
@@ -2691,7 +2816,10 @@ document.addEventListener('submit', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && event.target.dataset?.change === 'renameStep') { event.preventDefault(); event.target.blur(); }
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && event.target.closest?.('form[data-form="ownStep"]')) {
+    event.preventDefault();
+    closeStepField(true);
+  } else if (event.key === 'Escape') {
     const menu = $('details.menu[open]');
     if (menu) {
       event.preventDefault();
@@ -2745,14 +2873,14 @@ async function route() {
   ui.editing = !!ui.pendingEdit;
   ui.pendingEdit = false;
   if (page === 'goal' && goalId) {
-    if (goalId !== ui.goalId) ui.more.goal = ui.more.edit = ui.more.starts = false;
+    if (goalId !== ui.goalId) ui.more.goal = ui.more.ideas = ui.more.edit = ui.more.starts = false;
     ui.goalId = goalId;
     if (goalId !== 'new' && !findGoal(goalId)) { location.replace(`#/${ui.page}`); return; }
     if (!first) history.replaceState({ inApp: true }, '');
   } else {
     ui.goalId = null;
     ui.page = PAGES.includes(page) ? page : 'overview';
-    ui.more.goal = ui.more.edit = ui.more.starts = false;
+    ui.more.goal = ui.more.ideas = ui.more.edit = ui.more.starts = false;
     if (ui.page !== wasPage) {
       ui.more = {};
       ui.limit = 10;
@@ -2760,6 +2888,7 @@ async function route() {
     }
     if (ui.pendingMore) ui.more[ui.pendingMore] = true;
     ui.pendingMore = null;
+    ui.addingStep = false;
     ui.reorder = false;
     ui.importError = '';
     ui.authError = '';
