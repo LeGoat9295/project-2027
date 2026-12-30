@@ -122,8 +122,8 @@ let todayOverride = null;
 
 const ui = {
   page: 'overview', goalId: null, quick: null, editing: false, dirty: false, entryId: null, calMonth: null,
-  search: '', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
-  tab: 'timeline', timeline: 'all', limit: 30, reviewMonth: null, showAllToday: false, importError: '',
+  search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
+  more: {}, pendingMore: null, focus: null, timeline: 'all', limit: 10, reviewMonth: null, showAllToday: false, importError: '',
   authError: '', authBusy: false, passwordOpen: false, passwordNote: '',
 };
 
@@ -349,18 +349,27 @@ function setEarnings(goal, value) {
   goal.money.history = goal.money.history.filter((e) => e.date !== today()).concat({ date: today(), at: now(), value });
 }
 
+function saveTotal(goal, total) {
+  change(goal.id, (g, owner) => {
+    setEarnings(g, total);
+    started(g);
+    record(owner, g, 'progress', total === null ? 'Earnings total cleared' : `Earnings total ${P27.money(total)}`, `earn:${today()}`);
+  }, 'Earnings saved');
+}
+
 const unitLabel = (goal) => {
   const unit = P27.templateOf(goal) === 'golfers' ? 'golfers' : goal.config.unit;
   return unit ? unit[0].toUpperCase() + unit.slice(1) : 'Value';
 };
 
 /* Numerical goals keep a dated log of totals. Golfer goals keep one total per month. */
-function logValue(goalId, value, { entryId, date = today(), month, students, note } = {}) {
+function logValue(goalId, value, { entryId, date = entryDay(), month, students, note, start = null } = {}) {
   const goal = findGoal(goalId);
   const template = P27.templateOf(goal);
   const previous = P27.currentEntry(goal);
   change(goalId, (g, owner) => {
-    const useMonth = template === 'golfers' ? month || today().slice(0, 7) : null;
+    setStart(owner, g, start);
+    const useMonth = template === 'golfers' ? month || date.slice(0, 7) : null;
     let entry = g.log.find((e) => (entryId ? e.id === entryId : useMonth && e.month === useMonth));
     if (useMonth) g.log = g.log.filter((e) => e === entry || e.month !== useMonth);
     if (!entry) {
@@ -381,6 +390,21 @@ function logValue(goalId, value, { entryId, date = today(), month, students, not
     if (entry.note) text += ` · ${entry.note}`;
     record(owner, g, 'progress', text, entry.id, date);
   }, 'Progress saved');
+}
+
+/* A starting value typed beside the first entry. A loan's is also noted in the timeline, as when saved on its own. */
+function setStart(owner, goal, start) {
+  if (start === null) return;
+  goal.config.baseline = start;
+  if (P27.templateOf(goal) === 'loan') record(owner, goal, 'progress', `Starting balance ${P27.money(start)}`, `start:${today()}`);
+}
+
+function addMeasurement(owner, goal, entry) {
+  const { id, date, value, metric } = entry;
+  const unit = metric === 'weight' ? ' lb' : metric === 'fat' ? '% body fat' : goal.config.unit === '%' ? '%' : goal.config.unit ? ` ${goal.config.unit}` : '';
+  goal.measurements = goal.measurements.filter((e) => e.id !== id).concat(entry);
+  started(goal);
+  record(owner, goal, 'progress', `Logged ${P27.num(value)}${unit}`, id, date);
 }
 
 function removeEntry(goalId, field, entryId) {
@@ -436,8 +460,8 @@ function field(label, name, value = '', options = {}) {
   return `<div class="field"><label for="${fieldId}">${label}</label>${control}${hint ? `<p class="hint">${hint}</p>` : ''}</div>`;
 }
 const numberField = (label, name, value, options = {}) => field(label, name, value ?? '', { inputmode: 'decimal', autocomplete: 'off', ...options });
-function selectField(label, name, value, options, extra = {}) {
-  const fieldId = `f-${name}-${fieldCounter++}`;
+function selectField(label, name, value, options, attributes = {}) {
+  const { id: fieldId = `f-${name}-${fieldCounter++}`, ...extra } = attributes;
   const items = options.map(([v, text]) => `<option value="${esc(v)}"${v === value ? ' selected' : ''}>${esc(text)}</option>`).join('');
   return `<div class="field"><label for="${fieldId}">${label}</label><select id="${fieldId}" name="${name}"${attrs(extra)}>${items}</select></div>`;
 }
@@ -446,11 +470,20 @@ function fieldError(form, name, message) {
   form.querySelectorAll('.error-text').forEach((el) => el.remove());
   form.querySelectorAll('[aria-invalid]').forEach((el) => { el.removeAttribute('aria-invalid'); el.removeAttribute('aria-describedby'); });
   const input = form.elements[name];
+  openAround(input);
   input.setAttribute('aria-invalid', 'true');
   input.setAttribute('aria-describedby', 'field-error');
   (input.type === 'checkbox' ? input.closest('label') : input).insertAdjacentHTML('afterend', `<p class="error-text" id="field-error">${icon('alert')} ${esc(message)}</p>`);
   input.focus();
   return false;
+}
+
+/* Open any "More" that hides an element, so it can be seen and focused. */
+function openAround(el) {
+  for (let box = el.closest('details'); box; box = box.parentElement.closest('details')) {
+    box.open = true;
+    if (box.dataset.more) ui.more[box.dataset.more] = true;
+  }
 }
 
 /* Read a number field. Returns null when blank and optional, or undefined after showing an error. */
@@ -476,7 +509,7 @@ function readDay(form, name, min = '2000-01-01', max = today()) {
   return value;
 }
 
-const bar = (pct, cls = '', label = 'Progress') => (pct === null ? '' : `<span class="bar ${cls}" role="img" aria-label="${esc(label)} ${P27.pctText(pct)}"><span style="width:${pct}%"></span></span>`);
+const bar = (pct, cls = '', label = 'Progress') => (!(pct > 0) ? '' : `<span class="bar ${cls}" role="img" aria-label="${esc(label)} ${P27.pctText(pct)}"><span style="width:${pct}%"></span></span>`);
 const difficultyTag = (d) => `<span class="difficulty ${d}"><span class="dot" aria-hidden="true"></span>${cap(d)}</span>`;
 const empty = (message, action = '') => `<div class="empty"><p>${message}</p>${action}</div>`;
 const section = (title, body, cls = '') => `<section class="section ${cls}"><h2 class="label">${title}</h2>${body}</section>`;
@@ -590,6 +623,20 @@ const hbars = (rows) => `<ul class="hbars">${rows.map((r) => `<li><span class="h
 
 /* ---------- Screens ---------- */
 
+/* Main screens drop a trailing ".00"; nothing is ever rounded away. */
+const shortPts = (n) => P27.pts(n).replace(/\.00$/, '');
+/* The other person's stored name. */
+const otherName = () => (Sync.person() ? nameOf(Sync.other()) : state.profiles.find((p) => p.id !== state.activeProfileId).name);
+const daysLine = (year) => (year.before ? `Starts in ${plural(year.startsIn, 'day')}` : year.after ? '2027 is over' : `${plural(year.daysLeft, 'day')} left`);
+/* Today, or the last day of 2027 once the year is over: the date a main-screen save uses. */
+const entryDay = () => [today(), P27.YEAR_END].sort()[0];
+/* Stored activity text starts a loan with "— → $x"; the dash is not shown. */
+const activityText = (text) => text.replace('— → ', '');
+
+/* A "More" disclosure. Which ones are open survives re-renders in ui.more. */
+const more = (key, body, label = 'More') => `<details class="more" data-more="${key}"${ui.more[key] ? ' open' : ''}><summary id="more-${key}"><span>${label}</span>${icon('down')}</summary><div class="more-body">${body}</div></details>`;
+const group = (title, body) => (body ? `<div class="group"><h3 class="label">${title}</h3>${body}</div>` : '');
+
 function profileMenu() {
   // While signed in this device is one person's, so there is nothing to switch.
   const items = Sync.person()
@@ -599,32 +646,67 @@ function profileMenu() {
     <div class="menu-list">${items}<a class="btn ghost" href="#/compete">Compare</a></div></details>`;
 }
 
-const syncLine = () => (Sync.person() ? `<a class="sync-state" data-sync href="#/settings">${esc(Sync.status())}</a>` : '');
-const pageHead = (title, sub = '', { back = '', action = '' } = {}) => `<header class="page-head">${back}<div class="page-title"><h1 tabindex="-1">${title}</h1>${sub ? `<p class="muted">${sub}</p>` : ''}${syncLine()}</div>${action}${profileMenu()}</header>`;
+/* The header shows sync only when something is wrong. */
+const syncFine = (status) => status.startsWith('Synced') || (status === 'Waiting to sync' && navigator.onLine);
+const syncLine = () => (Sync.person() ? `<a class="sync-state" data-sync data-sync-line href="#/settings"${syncFine(Sync.status()) ? ' hidden' : ''}>${esc(Sync.status())}</a>` : '');
+const pageHead = (title, { back = '', action = '' } = {}) => `<header class="page-head">${back}<div class="page-title"><h1 tabindex="-1">${title}</h1>${syncLine()}</div>${action}${profileMenu()}</header>`;
 
+/* The round check-in button. There is none while check-ins are closed. */
 function checkButton(goal) {
   const day = today();
+  if (day < P27.YEAR_START || day > P27.YEAR_END) return '';
   const done = goal.checkins.includes(day);
-  const closed = day < P27.YEAR_START ? 'Opens Jan 1' : day > P27.YEAR_END ? '2027 is over' : '';
-  return `<span class="check-wrap">${btn('checkin', icon('check'), { id: goal.id, cls: `check${done && !closed ? ' on' : ''}`, disabled: !!closed, aria: `${done ? 'Undo check-in' : 'Check in'}: ${goal.title}`, extra: `aria-pressed="${done}"` })}${closed ? `<span class="check-note">${closed}</span>` : ''}</span>`;
+  return btn('checkin', icon('check'), { id: goal.id, cls: `check${done ? ' on' : ''}`, aria: `${done ? 'Undo check-in' : 'Check in'}: ${goal.title}`, extra: `aria-pressed="${done}"` });
 }
 
+const stepCount = (goal) => goal.milestones.filter((m) => m.done).length;
+const stepsText = (goal) => `${stepCount(goal)} of ${plural(goal.milestones.length, 'step')}`;
+const weekText = (s) => (s.weekCount >= s.weekNeed ? 'Done this week' : `${s.weekCount} of ${s.weekNeed} this week`);
+
+/* The few characters shown beside a goal's title. Empty when there is nothing to say. */
+function shortValue(goal) {
+  const template = P27.templateOf(goal);
+  if (goal.type === 'completion') return goal.status === 'in_progress' ? 'Started' : '';
+  if (goal.type === 'milestone') return goal.milestones.length ? stepsText(goal) : '';
+  if (goal.type === 'habit') {
+    const s = P27.habitStats(goal, today());
+    return s.weekly ? weekText(s) : s.current ? plural(s.current, 'day') : '';
+  }
+  if (goal.type === 'numerical') {
+    const value = template === 'money' ? P27.earnings(goal) : P27.currentEntry(goal)?.value ?? null;
+    if (value === null) return '';
+    if (template === 'loan') return `${P27.money(value)} left`;
+    if (P27.isDollars(goal)) return P27.money(value);
+    return goal.config.target === null ? P27.num(value) : `${P27.num(value)} of ${P27.num(goal.config.target)}`;
+  }
+  if (template === 'golf') {
+    const average = P27.scoringAverage(goal);
+    return average === null ? '' : P27.formatAverage(average, goal.config.target);
+  }
+  if (template === 'body') return bodyNow(goal);
+  const entry = P27.latest(goal.measurements.filter((m) => m.metric === 'main'));
+  return entry ? withUnit(entry.value, goal.config.unit) : '';
+}
+
+const withUnit = (value, unit) => `${P27.num(value)}${unit ? (unit === '%' ? '%' : ` ${unit}`) : ''}`;
+const bodyNow = (goal) => P27.bodyMetrics(goal).filter((m) => m.current !== null).map((m) => withUnit(m.current, m.unit)).join(' · ');
+
+const doneMark = (goal) => `${icon('check')} ${short(goal.completedAt)}`;
+
 function goalRow(goal, { plusOne = false, reorder = null } = {}) {
-  const p = P27.progress(goal, today());
   const done = goal.status === 'completed';
   let side = '';
   if (reorder) {
     side = `${btn('moveUp', icon('up'), { id: goal.id, cls: 'icon-btn', aria: `Move up: ${goal.title}`, disabled: reorder.first })}${btn('moveDown', icon('down'), { id: goal.id, cls: 'icon-btn', aria: `Move down: ${goal.title}`, disabled: reorder.last })}`;
   } else if (P27.hasCheckins(goal) && !done) side = checkButton(goal);
-  else if (plusOne && goal.type === 'numerical' && !P27.isDollars(goal) && !done) side = btn('step', '+1', { id: goal.id, arg: 1, cls: 'secondary', aria: `Add 1: ${goal.title}` });
+  else if (plusOne && goal.type === 'numerical' && !P27.isDollars(goal) && !done) side = plusButton(goal);
   return `<li class="row"><a class="row-main" href="#/goal/${esc(goal.id)}">
-      <span class="dot ${goal.difficulty}" aria-hidden="true"></span>
-      <span class="row-text"><span class="row-title">${esc(goal.title)}</span>
-        <span class="row-sub">${cap(goal.difficulty)}${goal.category ? ` · ${esc(goal.category)}` : ''}</span></span>
-      <span class="row-metric">${done ? `${icon('check')} ${short(goal.completedAt)}` : esc(p.metric)}</span>
-      ${done ? '' : bar(p.pct)}
+      <span class="row-text"><span class="row-title">${esc(goal.title)}</span></span>
+      <span class="row-metric">${done ? doneMark(goal) : esc(shortValue(goal))}</span>
+      ${done ? '' : bar(P27.progress(goal, today()).pct)}
     </a>${side}</li>`;
 }
+const plusButton = (goal) => btn('step', '+1', { id: goal.id, arg: 1, cls: 'secondary', aria: `Add 1: ${goal.title}` });
 const rows = (goals, options) => `<ul class="rows">${goals.map((g) => goalRow(g, options)).join('')}</ul>`;
 
 function ring(pct) {
@@ -635,13 +717,41 @@ function ring(pct) {
     </svg><div class="ring-text"><strong>${P27.pctText(pct)}</strong><span>complete</span></div></div>`;
 }
 
+/* Overview */
+
+/* Optional things to fill in before the year starts. Each row names the one box it opens on. */
+function setupLinks() {
+  const links = [];
+  const add = (g, text, name) => links.push(`<li><a href="#/goal/${esc(g.id)}" data-act="setupField" data-id="${esc(g.id)}" data-arg="${name}">${text}: ${esc(g.title)}</a></li>`);
+  for (const g of activeGoals()) {
+    const template = P27.templateOf(g);
+    if (g.status === 'completed') continue;
+    if (template === 'body') {
+      if (g.config.weight.baseline === null) add(g, 'Add your starting weight', 'weightBaseline');
+      if (g.config.fat.baseline === null) add(g, 'Add your starting body fat', 'fatBaseline');
+    } else if (template === 'money') { // its optional start is the net worth, not the earnings
+      if (g.money.netStart === null) add(g, 'Add your starting net worth', 'netStart');
+    } else if ((g.type === 'performance' || template === 'loan') && g.config.baseline === null) {
+      add(g, 'Add your start', template === 'loan' ? 'loanStart' : template === 'golf' ? 'golfBaseline' : 'baseline');
+    }
+  }
+  const habit = activeGoals().find((g) => g.type === 'habit' && !g.config.definition);
+  if (habit) add(habit, 'Add what counts', 'definition');
+  return links;
+}
+
 function todaySection() {
   const day = today();
   const year = P27.yearInfo(day);
-  if (year.after) return '';
-  if (year.before) return readyCard();
+  const none = { html: '', listed: [] };
+  if (year.after) return none;
   const habits = activeGoals().filter((g) => P27.hasCheckins(g) && g.status !== 'completed');
-  if (!habits.length) return section('Today', empty('No habits to check in.'));
+  if (year.before) {
+    const links = setupLinks();
+    if (!habits.length && !links.length) return none;
+    return { html: section('Today', `${habits.length ? '<p class="muted">Habits start Jan 1.</p>' : ''}${links.length ? more('setup', `<ul class="links">${links.join('')}</ul>`, `Optional setup (${links.length})`) : ''}`), listed: [] };
+  }
+  if (!habits.length) return none;
   const due = habits.filter((g) => {
     const s = P27.habitStats(g, day);
     return g.checkins.includes(day) || !(s.weekly && s.weekCount >= s.weekNeed);
@@ -650,72 +760,50 @@ function todaySection() {
   const shown = ui.showAllToday ? due : due.slice(0, 5);
   const list = shown.map((g) => {
     const s = P27.habitStats(g, day);
-    return `<li class="row"><a class="row-main" href="#/goal/${esc(g.id)}"><span class="dot ${g.difficulty}" aria-hidden="true"></span>
-      <span class="row-text"><span class="row-title">${esc(g.title)}</span><span class="row-sub">${s.weekly ? `${s.weekCount} of ${s.weekNeed} this week` : `${s.current}-day streak`}</span></span></a>${checkButton(g)}</li>`;
+    return `<li class="row"><a class="row-main" href="#/goal/${esc(g.id)}">
+      <span class="row-text"><span class="row-title">${esc(g.title)}</span>${s.weekly ? `<span class="row-sub">${weekText(s)}</span>` : ''}</span></a>${checkButton(g)}</li>`;
   }).join('');
-  return section('Today', `${allDone ? '<p class="muted">All checked in for today.</p>' : ''}<ul class="rows">${list}</ul>
-    ${due.length > 5 ? btn('showAllToday', ui.showAllToday ? 'Show fewer' : `Show all (${due.length})`, { cls: 'ghost' }) : ''}`);
+  return { html: section('Today', `${allDone ? '<p class="muted">All done today.</p>' : ''}<ul class="rows">${list}</ul>
+    ${due.length > 5 ? btn('showAllToday', ui.showAllToday ? 'Show fewer' : `Show all (${due.length})`, { cls: 'ghost' }) : ''}`), listed: shown.map((g) => g.id) };
 }
 
-function readyCard() {
-  const missing = [];
-  for (const g of activeGoals()) {
-    const template = P27.templateOf(g);
-    if (g.status === 'completed') continue;
-    if (template === 'body') { if (g.config.weight.baseline === null || g.config.fat.baseline === null) missing.push(g); }
-    else if (template === 'money') { if (g.money.netStart === null) missing.push(g); }
-    else if ((g.type === 'performance' || template === 'loan') && g.config.baseline === null) missing.push(g);
+function versusRow() {
+  const me = profile();
+  const link = (href, text) => `<a class="card link-row" href="${href}"><span>${text}</span>${href === '#/compete' ? '<small class="muted">Compare</small>' : ''}${icon('right')}</a>`;
+  const sides = Sync.person() ? Sync.sides() : state.profiles.map((p) => P27.summary(p, points(), today()));
+  const mine = sides.find((s) => s.id === me.id);
+  const theirs = sides.find((s) => s.id !== me.id);
+  if (theirs.waiting) return link('#/compete', `${esc(otherName())}: not synced yet`);
+  if (!Sync.person() && !state.profiles.find((p) => p.id !== me.id).goals.length) {
+    return Sync.on ? link('#/settings', `Sign in to see ${esc(theirs.name)}`) : link('#/compete', `Set up ${esc(theirs.name)}'s goals`);
   }
-  const habits = activeGoals().filter((g) => g.type === 'habit' && !g.config.definition);
-  const links = missing.map((g) => `<li><a href="#/goal/${esc(g.id)}">${esc(g.title)}</a></li>`).join('');
-  return section('Get ready', `<div class="card"><p>Set starting values and habit rules before January 1.</p>
-    ${links ? `<p class="muted">Missing a starting value:</p><ul class="links">${links}</ul>` : ''}
-    ${habits.length ? `<p class="muted">${plural(habits.length, 'habit')} with no "definition of done" yet.</p><ul class="links"><li><a href="#/goal/${esc(habits[0].id)}">Define: ${esc(habits[0].title)}</a></li></ul>` : ''}
-    ${links || habits.length ? '' : '<p class="muted">Everything is set up.</p>'}</div>`);
+  return link('#/compete', `<b>${esc(me.name)} ${shortPts(mine.earned)} pts</b> · <b>${esc(theirs.name)} ${shortPts(theirs.earned)} pts</b>`);
 }
 
 function renderOverview() {
-  const day = today();
-  const year = P27.yearInfo(day);
+  const year = P27.yearInfo(today());
   const goals = activeGoals();
+  const head = `${pageHead('PROJECT 2027')}${syncNotice()}`;
+  if (!goals.length) return `${head}<div class="single">${noGoals()}<p class="muted center">${daysLine(year)}</p></div>`;
   const s = P27.score(profile(), points());
-  const pinned = goals.filter((g) => g.pinned);
-  const recent = goals.filter((g) => g.updatedAt && (g.status !== 'not_started' || g.log.length || g.milestones.some((m) => m.done)))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
-  const upcoming = goals.filter((g) => g.deadline && g.status !== 'completed').sort((a, b) => a.deadline.localeCompare(b.deadline)).slice(0, 5);
-  const elapsed = Math.floor(year.elapsed); // never shows 100% before Dec 31
-  const scores = (Sync.person() ? Sync.sides() : state.profiles.map((p) => ({ name: p.name, ...P27.score(p, points()) })))
-    .map((x) => `${esc(x.name)} ${x.waiting ? 'not synced yet' : `${P27.pts(x.earned)} pts`}`).join(' · ');
-
-  return `${pageHead('PROJECT 2027', P27.formatDay(day, { weekday: 'long', month: 'long', day: 'numeric' }), { action: btn('quick', `${icon('plus')} Quick update`, { cls: 'primary head-quick' }) })}
-    ${syncNotice()}
-    ${goals.length ? `<div class="hero card">${ring(s.completion)}
+  const { html: today_, listed } = todaySection();
+  const pinned = goals.filter((g) => g.pinned && !listed.includes(g.id));
+  const hero = `<div class="hero card">${ring(s.completion)}
       <div class="hero-stats">
-        <p><strong>${s.completed} / ${s.total}</strong><span>goals completed</span></p>
-        <p><strong>${P27.pts(s.earned)} / ${P27.num(s.possible)}</strong><span>competition points</span></p>
-        <p><strong>${P27.pctText(s.pointsPct)}</strong><span>of available points</span></p>
-      </div></div>` : `<div class="card">${noGoals()}</div>`}
-    <div class="year">
-      <div class="year-text"><span>${year.before ? `Starts in ${plural(year.startsIn, 'day')} · ` : ''}${elapsed}% of year elapsed</span><span>${plural(year.daysLeft, 'day')} left</span></div>
-      ${bar(year.elapsed, 'neutral', 'Year elapsed')}
-    </div>
-    <div class="difficulty-row">${P27.DIFFICULTIES.map((d) => `<div class="cell ${d}">${difficultyTag(d)}<strong>${s.by[d].completed}/${s.by[d].total}</strong><span class="row-sub">${P27.pts(s.by[d].earned)} pts</span>${bar(s.by[d].completion, d, `${cap(d)} completion`)}</div>`).join('')}</div>
-    <div class="columns">
-      <div>
-        ${todaySection()}
-        ${btn('quick', `${icon('plus')} Quick update`, { cls: 'primary wide', extra: 'id="quick-main"' })}
-        ${section('Pinned', pinned.length ? rows(pinned, { plusOne: true }) : empty('Pin goals to keep them here.', '<a class="btn secondary" href="#/goals">Browse goals</a>'))}
-      </div>
-      <div>
-        ${section('Recently updated', recent.length ? rows(recent) : empty('Nothing logged yet.'))}
-        ${section('Upcoming target dates', upcoming.length ? `<ul class="rows">${upcoming.map((g) => `<li class="row"><a class="row-main" href="#/goal/${esc(g.id)}"><span class="dot ${g.difficulty}" aria-hidden="true"></span><span class="row-text"><span class="row-title">${esc(g.title)}</span><span class="row-sub">${g.deadline < day ? '<span class="overdue">Overdue</span> · ' : ''}${P27.formatDay(g.deadline)}</span></span></a></li>`).join('')}</ul>` : empty('No target dates set.'))}
-        ${section('Competition', `<a class="card link-row" href="#/compete">${icon('trophy')}<span>${scores}</span>${icon('right')}</a>`)}
-      </div>
-    </div>`;
+        <p><strong>${shortPts(s.earned)}</strong> points</p>
+        <p>${s.completed} of ${s.total} done</p>
+        <p class="muted">${daysLine(year)}</p>
+      </div></div>`;
+  const lists = `${today_}
+    ${btn('quick', `${icon('plus')} Quick update`, { cls: 'primary wide', extra: 'id="quick-main"' })}
+    ${pinned.length ? section('Pinned', rows(pinned, { plusOne: true })) : ''}`;
+  return `${head}<div class="${today_ || pinned.length ? 'columns' : 'single'}"><div>${hero}${versusRow()}</div><div>${lists}</div></div>`;
 }
 
-const noGoals = () => empty(`No goals yet. Add your first goal, or bring in your list: import a starter or backup file in Settings${Sync.on && !Sync.person() ? ', or sign in there' : ''}.`,
-  '<a class="btn primary" href="#/goal/new">Add goal</a> <a class="btn secondary" href="#/settings">Open Settings</a>');
+/* A signed-in phone that only looks, and has nothing of its own: adding goals here is not the point. */
+const viewOnlyEmpty = () => !!Sync.person() && Sync.meta().mode === 'viewing' && !activeGoals().length;
+const noGoals = () => (viewOnlyEmpty() ? empty('This phone is view only.', '<a class="btn primary" href="#/settings">Open Settings</a>') : empty('No goals yet.',
+  `<a class="btn primary" href="#/goal/new">Add goal</a> <a class="btn secondary" href="#/settings">${Sync.on && !Sync.person() ? 'Sign in or restore a backup' : 'Restore a backup'}</a>`));
 
 /* Goals */
 
@@ -723,105 +811,127 @@ const filtering = () => ui.search.trim() !== '' || ui.status !== 'all' || ui.dif
 
 function goalList() {
   const all = activeGoals();
+  if (!all.length) return noGoals();
   const search = ui.search.trim().toLowerCase();
-  const shown = all.filter((g) => (ui.status === 'all' || g.status === ui.status)
+  const shown = all.filter((g) => (ui.show === 'all' || (ui.show === 'done') === (g.status === 'completed'))
+    && (ui.status === 'all' || g.status === ui.status)
     && (ui.difficulty === 'all' || g.difficulty === ui.difficulty)
     && (ui.category === 'all' || g.category === ui.category)
     && (!search || `${g.title} ${g.description} ${g.category}`.toLowerCase().includes(search)));
-  if (!all.length) return noGoals();
-  const clear = filtering() ? btn('clearFilters', 'Clear filters', { cls: 'ghost' }) : '';
-  if (!shown.length) return empty('No goals match.', clear);
-  const count = `<div class="list-meta"><span class="muted">${filtering() ? `${shown.length} of ${all.length}` : plural(all.length, 'goal')}</span>${clear}</div>`;
-  if (ui.reorder && !filtering()) return count + `<ul class="rows">${shown.map((g, i) => goalRow(g, { reorder: { first: i === 0, last: i === shown.length - 1 } })).join('')}</ul>`;
-  if (state.settings.goalsView === 'list') return count + rows(shown);
-  return count + `<ul class="cards">${shown.map((g) => {
-    const p = P27.progress(g, today());
+  const filtered = filtering() && !ui.more.goals
+    ? `<div class="list-meta"><span class="muted">Filtered: ${plural(shown.length, 'goal')}</span>${btn('clearFilters', 'Clear', { cls: 'ghost', aria: 'Clear filters' })}</div>` : '';
+  if (!shown.length) return filtered + empty(filtering() ? 'No goals match.' : ui.show === 'todo' ? 'All done.' : 'Nothing done yet.');
+  if (ui.reorder) return `<ul class="rows">${shown.map((g, i) => goalRow(g, { reorder: { first: i === 0, last: i === shown.length - 1 } })).join('')}</ul>`;
+  if (state.settings.goalsView === 'list') return filtered + rows(shown);
+  return `${filtered}<ul class="cards">${shown.map((g) => {
+    const done = g.status === 'completed';
+    const value = done ? doneMark(g) : esc(shortValue(g));
     return `<li class="card goal-card"><a href="#/goal/${esc(g.id)}">
-      <span class="card-top">${difficultyTag(g.difficulty)}<span class="card-icons">${g.pinned ? `<span role="img" aria-label="Pinned">${icon('pin')}</span>` : ''}${g.isPrivate ? `<span role="img" aria-label="Private">${icon('lock')}</span>` : ''}</span></span>
+      ${g.pinned || g.isPrivate ? `<span class="card-icons">${g.pinned ? `<span role="img" aria-label="Pinned">${icon('pin')}</span>` : ''}${g.isPrivate ? `<span role="img" aria-label="Private">${icon('lock')}</span>` : ''}</span>` : ''}
       <span class="row-title">${esc(g.title)}</span>
-      <span class="card-metric">${esc(p.metric)}</span>
-      ${bar(p.pct)}
-      <span class="row-sub">${g.status === 'completed' ? `${icon('check')} Completed ${short(g.completedAt)}` : { not_started: 'Not started', in_progress: 'In progress' }[g.status]}</span>
-    </a>${P27.hasCheckins(g) && g.status !== 'completed' ? checkButton(g) : ''}</li>`;
+      ${value ? `<span class="card-metric">${value}</span>` : ''}
+      ${done ? '' : bar(P27.progress(g, today()).pct)}
+    </a>${P27.hasCheckins(g) && !done ? checkButton(g) : ''}</li>`;
   }).join('')}</ul>`;
+}
+
+function goalFilters(all, archived) {
+  const categories = [...new Set(all.map((g) => g.category).filter(Boolean))].sort();
+  if (ui.category !== 'all' && !categories.includes(ui.category)) ui.category = 'all';
+  const options = (name, label, list) => selectField(label, name, ui[name], list, { 'data-change': name, id: `${name}-filter` });
+  const layout = state.settings.goalsView;
+  return `<div class="search"><label class="sr-only" for="search">Search goals</label>
+      <input id="search" type="search" placeholder="Search goals" value="${esc(ui.search)}" autocomplete="off">
+      ${btn('clearSearch', icon('x'), { cls: 'icon-btn', aria: 'Clear search' })}</div>
+    <div class="filters">
+      ${options('status', 'Status', [['all', 'Any'], ['not_started', 'Not started'], ['in_progress', 'In progress']])}
+      ${options('difficulty', 'Difficulty', [['all', 'Any'], ...P27.DIFFICULTIES.map((d) => [d, cap(d)])])}
+      ${options('category', 'Category', [['all', 'Any'], ...categories.map((c) => [c, c])])}
+    </div>
+    <div class="buttons" role="group" aria-label="View">
+      ${btn('goalsView', `${icon('list')} List`, { arg: 'list', cls: 'toggle', extra: `aria-pressed="${layout === 'list'}"` })}
+      ${btn('goalsView', `${icon('cards')} Cards`, { arg: 'cards', cls: 'toggle', extra: `aria-pressed="${layout === 'cards'}"` })}
+    </div>
+    <div class="buttons">${btn('reorder', 'Reorder', { disabled: all.length < 2 })}
+      ${archived.length ? btn('toggleArchived', `Archived (${archived.length}) ${icon(ui.showArchived ? 'up' : 'down')}`, { cls: 'ghost', extra: `aria-expanded="${ui.showArchived}"` }) : ''}</div>
+    ${ui.showArchived && archived.length ? `<ul class="rows">${archived.map((g) => `<li class="row archived"><span class="row-main static"><span class="row-title">${esc(g.title)}</span></span>${btn('restore', 'Restore', { id: g.id, aria: `Restore: ${g.title}` })}${btn('deleteGoal', 'Delete', { id: g.id, cls: 'destructive', aria: `Delete: ${g.title}` })}</li>`).join('')}</ul>` : ''}`;
 }
 
 function renderGoals() {
   const all = activeGoals();
-  const archived = profile().goals.filter((g) => g.archived);
-  const categories = [...new Set(all.map((g) => g.category).filter(Boolean))].sort();
-  if (ui.category !== 'all' && !categories.includes(ui.category)) ui.category = 'all';
-  const chips = [['all', 'All'], ['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
-    .map(([value, label]) => btn('status', label, { arg: value, cls: 'chip', extra: `aria-pressed="${ui.status === value}"` })).join('');
-  const layout = state.settings.goalsView;
-  return `${pageHead('Goals', plural(all.length, 'goal'), { action: `<a class="btn primary" href="#/goal/new">${icon('plus')} Add goal</a>` })}
-    <div class="search"><label class="sr-only" for="search">Search goals</label>
-      <input id="search" type="search" placeholder="Search goals" value="${esc(ui.search)}" autocomplete="off">
-      ${btn('clearSearch', icon('x'), { cls: 'icon-btn', aria: 'Clear search' })}</div>
-    <div class="chips" role="group" aria-label="Status">${chips}</div>
-    <div class="toolbar">
-      <label class="sr-only" for="difficulty-filter">Difficulty</label>
-      <select id="difficulty-filter" data-change="difficulty">${[['all', 'All difficulties'], ['easy', 'Easy'], ['medium', 'Medium'], ['hard', 'Hard']].map(([v, t]) => `<option value="${v}"${ui.difficulty === v ? ' selected' : ''}>${t}</option>`).join('')}</select>
-      <label class="sr-only" for="category-filter">Category</label>
-      <select id="category-filter" data-change="category"><option value="all">All categories</option>${categories.map((c) => `<option value="${esc(c)}"${ui.category === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select>
-      ${btn('goalsView', icon('list'), { arg: 'list', cls: 'toggle', aria: 'List view', extra: `aria-pressed="${layout === 'list'}"` })}
-      ${btn('goalsView', icon('cards'), { arg: 'cards', cls: 'toggle', aria: 'Card view', extra: `aria-pressed="${layout === 'cards'}"` })}
-      ${btn('reorder', ui.reorder ? 'Done' : 'Reorder', { cls: 'toggle', disabled: filtering() || all.length < 2, extra: `aria-pressed="${ui.reorder}"` })}
-    </div>
-    <p class="hint" id="reorder-note"${filtering() ? '' : ' hidden'}>Clear filters to reorder.</p>
-    <div id="goal-list">${goalList()}</div>
-    ${archived.length ? `<div class="archived">${btn('toggleArchived', `Archived (${archived.length}) ${icon(ui.showArchived ? 'up' : 'down')}`, { cls: 'ghost', extra: `aria-expanded="${ui.showArchived}"` })}
-      ${ui.showArchived ? `<ul class="rows">${archived.map((g) => `<li class="row"><span class="row-main static"><span class="dot ${g.difficulty}" aria-hidden="true"></span><span class="row-text"><span class="row-title">${esc(g.title)}</span><span class="row-sub">${cap(g.difficulty)}</span></span></span>${btn('restore', 'Restore', { id: g.id })}${btn('deleteGoal', 'Delete', { id: g.id, cls: 'destructive' })}</li>`).join('')}</ul>` : ''}</div>` : ''}`;
+  const open = !!ui.more.goals;
+  const chips = [['todo', 'To do'], ['done', 'Done'], ['all', 'All']]
+    .map(([value, label]) => btn('show', label, { arg: value, cls: 'chip', extra: `aria-pressed="${ui.show === value}"` })).join('');
+  const bar_ = ui.reorder ? `<div class="chips">${btn('reorder', 'Done', { cls: 'primary' })}</div>`
+    : `<div class="chips" role="group" aria-label="Show">${chips}${btn('goalsMore', `More ${icon(open ? 'up' : 'down')}`, { cls: 'ghost more-toggle', extra: `id="more-goals" aria-expanded="${open}" aria-controls="goals-more"` })}</div>`;
+  return `${pageHead('Goals', { action: viewOnlyEmpty() ? '' : `<a class="btn primary" href="#/goal/new">${icon('plus')} Add goal</a>` })}
+    ${bar_}
+    <div id="goals-more" class="more-panel"${open ? '' : ' hidden'}>${open ? goalFilters(all, profile().goals.filter((g) => g.archived)) : ''}</div>
+    <div id="goal-list">${goalList()}</div>`;
 }
 
 /* Activity */
 
+const KINDS = { completions: 'completion', progress: 'progress', notes: 'note' };
+
 function timeline() {
   const owner = profile();
-  const kinds = { completions: 'completion', progress: 'progress', notes: 'note' };
-  const all = owner.activity.filter((a) => ui.timeline === 'all' || a.kind === kinds[ui.timeline])
+  const all = owner.activity.filter((a) => ui.timeline === 'all' || a.kind === KINDS[ui.timeline])
     .sort((a, b) => b.day.localeCompare(a.day) || b.at.localeCompare(a.at));
-  const chips = [['all', 'All'], ['completions', 'Completions'], ['progress', 'Progress'], ['notes', 'Notes']]
-    .map(([v, t]) => btn('timeline', t, { arg: v, cls: 'chip', extra: `aria-pressed="${ui.timeline === v}"` })).join('');
   let day = '';
   const items = all.slice(0, ui.limit).map((a) => {
     const goal = a.goalId ? findGoal(a.goalId) : null;
-    const heading = a.day !== day ? `<li class="day-head"><h2>${P27.formatDay((day = a.day), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}</h2></li>` : '';
-    const inner = `<span class="kind">${icon({ completion: 'check', progress: 'activity', note: 'note' }[a.kind])}</span>
-      <span class="row-text"><span class="row-title">${goal ? esc(goal.title) : 'Reflection'}</span><span class="row-sub">${esc(a.text)}</span></span>
-      <time datetime="${a.at}">${new Date(a.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}</time>`;
+    const heading = a.day !== day ? `<li class="day-head"><h2>${P27.formatDay((day = a.day), { weekday: 'short', month: 'short', day: 'numeric' })}</h2></li>` : '';
+    const inner = `<span class="row-text"><span class="row-title">${goal ? esc(goal.title) : 'Reflection'}</span><span class="row-sub">${esc(activityText(a.text))}</span></span>`;
     return `${heading}<li class="row">${goal ? `<a class="row-main" href="#/goal/${esc(goal.id)}">${inner}</a>` : `<span class="row-main static">${inner}</span>${btn('deleteNote', icon('x'), { id: a.id, cls: 'icon-btn', aria: 'Delete note' })}`}</li>`;
   }).join('');
-  return `<div class="chips" role="group" aria-label="Filter">${chips}</div>
-    <form data-form="note" class="card" novalidate>${field('Add a note or reflection', 'note', '', { type: 'textarea', maxlength: 4000 })}<button class="btn secondary">Add note</button></form>
-    ${all.length ? `<ul class="rows timeline">${items}</ul>` : empty(ui.timeline === 'all' ? 'Your progress will appear here.' : 'Nothing here yet.')}
+  const filtered = ui.timeline === 'all' ? '' : `<div class="list-meta"><span class="muted">Showing ${ui.timeline}</span>${btn('timeline', 'Clear', { arg: 'all', cls: 'ghost', aria: 'Show all activity' })}</div>`;
+  return `${filtered}${all.length ? `<ul class="rows timeline">${items}</ul>` : empty('Nothing yet.')}
     ${all.length > ui.limit ? btn('more', 'Show more', { cls: 'secondary wide' }) : ''}`;
 }
 
-function insights() {
+const chartCard = (title, body, cls = '') => `<section class="card ${cls}"><h2 class="label">${title}</h2>${body}</section>`;
+
+function progressChart() {
+  const byMonth = P27.monthly(profile(), points(), today()).slice(0, monthsSoFar());
+  const overall = byMonth.map((m, i) => ({ x: i, y: m.completion, label: MONTHS[i] }));
+  return chartCard('Progress', overall.length ? lineChart('Completion percentage by month', overall, { slots: 12, max: 100, xLabels: MONTHS.map((m, i) => [i, m]), format: P27.pctText }) : '<p class="muted">Starts Jan 1.</p>', 'progress-card');
+}
+
+function dueDates() {
+  const day = today();
+  return activeGoals().filter((g) => g.deadline && g.status !== 'completed').sort((a, b) => a.deadline.localeCompare(b.deadline))
+    .map((g) => ({ goal: g, late: g.deadline < day }));
+}
+
+function activityMore(due) {
   const goals = activeGoals();
   const done = goals.filter((g) => g.status === 'completed').sort((a, b) => b.completedAt.localeCompare(a.completedAt));
   const months = monthsSoFar();
   const byMonth = P27.monthly(profile(), points(), today()).slice(0, months);
-  const overall = byMonth.map((m, i) => ({ x: i, y: m.completion, label: MONTHS[i] }));
   // Net change: progress can go down, so a month can be negative.
   const net = byMonth.map((m, i) => Math.round((m.earned - (i ? byMonth[i - 1].earned : 0)) * 100) / 100);
   const widest = Math.max(...net.map(Math.abs), 1);
   const signedPts = (v) => `${v > 0 ? '+' : v < 0 ? '−' : ''}${P27.pts(Math.abs(v))}`;
   const perMonth = MONTHS.map((_, i) => done.filter((g) => g.completedAt.startsWith(monthKey(i))));
   const slice = perMonth.slice(0, months);
-  const inYear = perMonth.some((m) => m.length);
-  const card = (title, body, cls = '') => `<section class="card ${cls}"><h2 class="label">${title}</h2>${body}</section>`;
-  const habits = goals.filter(P27.hasCheckins);
+  const inYear = slice.some((m) => m.length);
+  const habits = goals.filter(P27.hasCheckins).map((g) => ({ name: g.title, pct: P27.habitStats(g, today()).consistency })).filter((h) => h.pct !== null);
   const categories = [...new Set(goals.map((g) => g.category || 'Uncategorized'))].sort();
-  return `<div class="insights">
-    ${card('Overall progress over time', overall.length ? lineChart('Completion percentage by month', overall, { slots: 12, max: 100, xLabels: MONTHS.map((m, i) => [i, m]), format: P27.pctText }) : empty('Your progress line starts on January 1, 2027.'), 'span')}
-    ${card('Goals completed per month', `${inYear ? monthChart('Goals completed by month', slice.map((m) => m.length)) : empty('Complete a goal to see monthly totals.')}
-      <h3 class="label">Completion history</h3>${done.length ? `<ul class="history">${done.map((g) => `<li><a href="#/goal/${esc(g.id)}">${esc(g.title)}</a><span class="muted">${P27.formatDay(g.completedAt)}</span></li>`).join('')}</ul>` : '<p class="muted">No completed goals yet.</p>'}`)}
-    ${card('Points per month (net change)', net.some(Boolean) ? `<ul class="hbars net">${net.map((v, i) => `<li><span class="hbar-name">${MONTHS[i]}</span><span class="hbar-value">${signedPts(v)}</span><span class="bar${v < 0 ? ' down' : ''}" aria-hidden="true"><span style="width:${(Math.abs(v) / widest) * 100}%"></span></span></li>`).join('')}</ul>` : empty(months ? 'No points yet.' : 'Monthly points start in January 2027.'))}
-    ${card('Habit consistency', habits.length ? hbars(habits.map((g) => { const c = P27.habitStats(g, today()).consistency; return { name: g.title, pct: c, value: c === null ? '—' : P27.pctText(c) }; })) : empty('No habit goals.'))}
-    ${card('Completion by category', goals.length ? hbars(categories.map((c) => { const inCategory = goals.filter((g) => (g.category || 'Uncategorized') === c); const n = inCategory.filter((g) => g.status === 'completed').length; return { name: c, pct: (n / inCategory.length) * 100, value: `${n}/${inCategory.length}` }; })) : empty('No goals yet.'))}
-  </div>`;
+  const chips = [['all', 'All'], ['completions', 'Completions'], ['progress', 'Progress'], ['notes', 'Notes']]
+    .map(([v, t]) => btn('timeline', t, { arg: v, cls: 'chip', extra: `aria-pressed="${ui.timeline === v}"` })).join('');
+  const charts = [
+    done.length ? chartCard('Goals completed per month', `${inYear ? monthChart('Goals completed by month', slice.map((m) => m.length)) : ''}
+      <ul class="history">${done.map((g) => `<li><a href="#/goal/${esc(g.id)}">${esc(g.title)}</a><span class="muted">${P27.formatDay(g.completedAt)}</span></li>`).join('')}</ul>`) : '',
+    net.some(Boolean) ? chartCard('Points per month (net change)', `<ul class="hbars net">${net.map((v, i) => `<li><span class="hbar-name">${MONTHS[i]}</span><span class="hbar-value">${signedPts(v)}</span>${v ? `<span class="bar${v < 0 ? ' down' : ''}" aria-hidden="true"><span style="width:${(Math.abs(v) / widest) * 100}%"></span></span>` : ''}</li>`).join('')}</ul>`) : '',
+    habits.length ? chartCard('Habit consistency', hbars(habits.map((h) => ({ ...h, value: P27.pctText(h.pct) })))) : '',
+    goals.length ? chartCard('By category', hbars(categories.map((c) => { const inCategory = goals.filter((g) => (g.category || 'Uncategorized') === c); const n = inCategory.filter((g) => g.status === 'completed').length; return { name: c, pct: (n / inCategory.length) * 100, value: `${n}/${inCategory.length}` }; }))) : '',
+  ].join('');
+  return `<form data-form="note" novalidate>${field('Add a note', 'note', '', { type: 'textarea', maxlength: 4000 })}<button class="btn secondary">Add note</button></form>
+    ${group('Show', `<div class="chips" role="group" aria-label="Filter">${chips}</div>`)}
+    ${group('Due dates', due.length ? `<ul class="rows">${due.map(({ goal, late }) => `<li class="row"><a class="row-main" href="#/goal/${esc(goal.id)}"><span class="row-text"><span class="row-title">${esc(goal.title)}</span><span class="row-sub">${late ? '<span class="overdue">Late</span> · ' : ''}${P27.formatDay(goal.deadline)}</span></span></a></li>`).join('')}</ul>` : '')}
+    ${group('Monthly review', review())}
+    ${charts ? `<div class="insights">${charts}</div>` : ''}`;
 }
 
 const REVIEW_FIELDS = [['well', 'What went well'], ['accomplished', 'What I accomplished'], ['struggled', 'What I struggled with'], ['priorities', 'Priorities for next month']];
@@ -831,18 +941,18 @@ function review() {
   const saved = profile().reviews;
   const current = saved[ui.reviewMonth] || {};
   const monthName = (m) => P27.formatDay(`${m}-01`, { month: 'long', year: 'numeric' });
-  return `<form data-form="review" class="card" novalidate>
+  const months = Object.keys(saved).sort().reverse();
+  return `<form data-form="review" data-slot="${ui.reviewMonth}" novalidate>
       ${selectField('Month', 'month', ui.reviewMonth, MONTHS.map((_, i) => [monthKey(i), monthName(monthKey(i))]), { 'data-change': 'reviewMonth' })}
       ${REVIEW_FIELDS.map(([key, label]) => field(label, key, current[key] || '', { type: 'textarea', maxlength: 5000 })).join('')}
-      <p class="hint">Saves as you type.</p>
-      <button class="btn primary">Save review</button></form>
-    ${section('Saved reviews', Object.keys(saved).length ? `<ul class="rows">${Object.keys(saved).sort().reverse().map((m) => `<li class="row">${btn('openReview', `${monthName(m)} ${icon('right')}`, { arg: m, cls: 'ghost wide' })}</li>`).join('')}</ul>` : empty('No saved reviews yet.'))}`;
+      <button class="btn secondary">Save review</button></form>
+    ${months.length ? `<h4 class="label">Saved reviews</h4><ul class="rows">${months.map((m) => `<li class="row">${btn('openReview', `${monthName(m)} ${icon('right')}`, { arg: m, cls: 'ghost wide' })}</li>`).join('')}</ul>` : ''}`;
 }
 
 function renderActivity() {
-  const tabs = [['timeline', 'Timeline'], ['insights', 'Insights'], ['review', 'Review']]
-    .map(([v, t]) => btn('tab', t, { arg: v, cls: 'segment', extra: `aria-pressed="${ui.tab === v}"` })).join('');
-  return `${pageHead('Activity')}<div class="segmented" role="group" aria-label="Activity view">${tabs}</div>${{ timeline, insights, review }[ui.tab]()}`;
+  const due = dueDates();
+  const late = due.filter((d) => d.late).length;
+  return `${pageHead('Activity')}${timeline()}${progressChart()}${more('activity', activityMore(due), late ? `More · ${late} late` : 'More')}`;
 }
 
 /* Settings */
@@ -852,7 +962,7 @@ function renderActivity() {
 const nameOf = (id) => (id === Sync.person() ? profile().name : Sync.meta().remote?.people?.[id]?.name || state.profiles.find((p) => p.id === id).name);
 const valuesText = (v) => P27.DIFFICULTIES.map((d) => `${cap(d)} ${P27.num(v[d])}`).join(' · ');
 
-const takeOverButton = () => btn('takeOver', ui.authBusy ? 'Working…' : 'Track on this device from now on', { cls: 'primary', disabled: ui.authBusy });
+const takeOverButton = () => btn('takeOver', ui.authBusy ? 'Working…' : 'Track here', { cls: 'primary', disabled: ui.authBusy });
 
 /* Things that need a decision, shown at the top of the Overview. */
 function syncNotice() {
@@ -864,7 +974,7 @@ function syncNotice() {
   if (m.mode === 'choosing') return card('Choose how this device syncs.', account);
   if (m.lost) return card('Another device is now tracking your goals. This one has stopped uploading. Everything on it is kept.', account);
   const q = m.remote?.proposal;
-  if (q && q.from_person !== Sync.person()) return card(`${esc(nameOf(q.from_person))} proposes new point values.`, '<a class="btn secondary" href="#/settings">Review</a>');
+  if (q && q.from_person !== Sync.person()) return card(`${esc(nameOf(q.from_person))} proposes new point values.`, btn('reviewPoints', 'Review'));
   return '';
 }
 
@@ -880,20 +990,35 @@ function signInForm() {
 function accountBody() {
   if (Sync.error) return `<p class="error-text" role="alert">${icon('alert')} ${esc(Sync.error)}</p>`;
   const who = Sync.person();
+  const other = esc(otherName());
   if (!who) {
-    return `<p>Sign in to track on your own phone and see each other's score.</p>${signInForm()}
-      <p class="hint">Accounts are made by the project owner; there is no sign-up here. Forgot your password? Ask the owner to reset the account.</p>`;
+    return `<p>Sign in to sync and see ${other}.</p>${signInForm()}
+      <p class="hint">No sign-up here. Forgot it? Ask the owner.</p>`;
   }
   const m = Sync.meta();
   const out = btn('signOut', 'Sign out', { cls: 'ghost' });
   const problem = ui.authError && !m.expired ? `<p class="error-text" role="alert">${icon('alert')} ${esc(ui.authError)}</p>` : '';
-  const head = `<p>Signed in as <strong>${esc(profile().name)}</strong> · <span data-sync>${esc(Sync.status())}</span></p>`;
+  const head = `<p><strong>${esc(profile().name)}</strong> · <span data-sync>${esc(Sync.status())}</span></p>`;
   if (m.expired) return `${head}<p>Your sign-in expired. Sign in again; nothing on this device is lost.</p>${signInForm()}${out}`;
   if (m.mode === 'choosing') {
-    return `${head}<p>Only one device uploads your goals at a time, and another one has been doing it.</p>
-      <p class="hint"><strong>Track on this device</strong> brings in the synced goals and stops the other device uploading. Goals with progress recorded here keep this device's version; a backup copy is saved first. <strong>View only</strong> changes nothing here and uploads nothing.</p>
+    return `${head}<p class="hint"><strong>Track here</strong>: gets your synced goals and stops the other phone uploading. Progress on this phone is kept; a backup is saved first. <strong>View only</strong>: changes nothing.</p>
       ${problem}<div class="buttons">${takeOverButton()}${btn('viewOnly', 'View only', { disabled: ui.authBusy })}${out}</div>`;
   }
+  if (m.mode === 'viewing') {
+    return `${head}<p>${m.lost ? 'Another device took over tracking. This one has stopped uploading, and everything on it is kept.' : 'View only. This phone uploads nothing.'}</p>
+      ${problem}<div class="buttons">${takeOverButton()}${out}</div>`;
+  }
+  const kept = (m.keptPrivate || []).map((id) => findGoal(id)).filter((g) => g?.isPrivate);
+  const keptNote = kept.length ? `<p role="status">Kept private because this device and your synced copy disagreed: ${kept.map((g) => esc(g.title)).join(', ')}. To share one, edit it and untick “Hide this goal's name from ${other}”.</p>` : '';
+  return `${head}${keptNote}<p class="hint">${other} sees your scores and the names of goals you haven't hidden. Your notes and numbers stay on this phone.</p>
+    ${m.problem ? `<p class="error-text" role="alert">${icon('alert')} Sync problem: ${esc(m.problem)}. Your changes are saved here and will be sent later.</p>` : ''}
+    <div class="buttons">${m.problem ? btn('syncNow', 'Sync now') : ''}${out}</div>`;
+}
+
+/* Change password and Sync now, kept out of the way while signed in. */
+function accountTools() {
+  const m = Sync.meta();
+  if (!Sync.person() || m.expired || m.mode === 'choosing') return '';
   const password = `<details class="password"${ui.passwordOpen ? ' open' : ''}><summary class="btn secondary">Change password</summary>
     <form data-form="password" class="auth" novalidate>
       ${field('Current password', 'current', '', { type: 'password', autocomplete: 'current-password' })}
@@ -901,20 +1026,13 @@ function accountBody() {
       ${field('New password again', 'again', '', { type: 'password', autocomplete: 'new-password' })}
       ${ui.passwordNote ? `<p class="hint" role="status">${esc(ui.passwordNote)}</p>` : ''}
       <button class="btn secondary">Save new password</button></form></details>`;
-  if (m.mode === 'viewing') {
-    return `${head}<p>${m.lost ? 'Another device took over tracking. This one has stopped uploading, and everything on it is kept.' : 'View only. This device uploads nothing; the comparison shows what your tracking device has synced.'}</p>
-      ${problem}<div class="buttons">${takeOverButton()}${out}</div>${password}`;
-  }
-  const kept = (m.keptPrivate || []).map((id) => findGoal(id)).filter((g) => g?.isPrivate);
-  const keptNote = kept.length ? `<p role="status">Kept private because this device and your synced copy disagreed: ${kept.map((g) => esc(g.title)).join(', ')}. To share one, edit it and untick “Private in comparison”.</p>` : '';
-  return `${head}${keptNote}<p class="hint">This device uploads your progress. The other person sees your scores, and your goals that are not private. Notes, health and money figures never leave this device.</p>
-    ${m.problem ? `<p class="error-text" role="alert">${icon('alert')} Sync problem: ${esc(m.problem)}. Your changes are saved here and will be sent later.</p>` : ''}
-    <div class="buttons">${btn('syncNow', 'Sync now')}${out}</div>${password}`;
+  const sync = m.mode === 'tracking' && !m.problem ? `<div class="buttons">${btn('syncNow', 'Sync now')}</div>` : '';
+  return password + sync;
 }
 
 function pointsGroup() {
   const p = points();
-  const inputs = `<div class="trio">${P27.DIFFICULTIES.map((d) => numberField(`${cap(d)} points`, d, p[d], { inputmode: 'numeric' })).join('')}</div>`;
+  const inputs = `<div class="trio">${P27.DIFFICULTIES.map((d) => numberField(cap(d), d, p[d], { inputmode: 'numeric' })).join('')}</div>`;
   const compare = `<a class="btn secondary" href="#/compete">${icon('trophy')} Open comparison</a>`;
   if (!Sync.person()) {
     return `<form data-form="points" novalidate>${inputs}
@@ -924,36 +1042,41 @@ function pointsGroup() {
   const q = Sync.meta().remote?.proposal;
   const mine = q?.from_person === Sync.person();
   const waiting = !q ? ''
-    : mine ? `<p>You proposed ${valuesText(q)}. Waiting for an answer.</p><div class="buttons">${btn('declinePoints', 'Withdraw', { id: q.id })}</div>`
-      : `<p><strong>${esc(nameOf(q.from_person))}</strong> proposes ${valuesText(q)}.</p><div class="buttons">${btn('acceptPoints', 'Accept', { id: q.id, cls: 'primary' })}${btn('declinePoints', 'Decline', { id: q.id })}</div>`;
+    : `<div id="proposal" tabindex="-1">${mine ? `<p>You proposed ${valuesText(q)}. Waiting for an answer.</p><div class="buttons">${btn('declinePoints', 'Withdraw', { id: q.id })}</div>`
+      : `<p><strong>${esc(nameOf(q.from_person))}</strong> proposes ${valuesText(q)}.</p><div class="buttons">${btn('acceptPoints', 'Accept', { id: q.id, cls: 'primary' })}${btn('declinePoints', 'Decline', { id: q.id })}</div>`}</div>`;
   return `<p class="muted">Shared by both of you: ${valuesText(p)}</p>${waiting}
     ${q && !mine ? '' : `<form data-form="propose" novalidate>${inputs}<button class="btn secondary">Propose new values</button></form>
     <p class="hint">Nothing changes until the other person accepts.</p>`}${compare}`;
 }
 
-function renderSettings() {
-  const { goalsView, lastExport } = state.settings;
+function advanced() {
   const who = Sync.person();
-  const group = (title, body, cls = '') => section(title, `<div class="card ${cls}">${body}</div>`);
-  const singles = (who ? [profile()] : state.profiles).map((x) => btn('exportOne', `Export ${esc(x.name)} only`, { arg: x.id })).join('');
+  const singles = (who ? [profile()] : state.profiles).map((x) => btn('exportOne', `Save only ${esc(x.name)}'s backup`, { arg: x.id })).join('');
+  return `${group('Points', pointsGroup())}
+    ${who ? '' : group('Switch profile', `<div class="buttons">${state.profiles.map((x) => btn('profile', esc(x.name), { arg: x.id, cls: 'toggle', extra: `aria-pressed="${x.id === state.activeProfileId}"` })).join('')}</div>`)}
+    ${group('Account', accountTools())}
+    ${group('One person', `<div class="buttons">${singles}</div><p class="hint">Use this file to share with one person.</p>
+      ${Store.latestBackup('takeover') ? `<div class="buttons">${btn('exportTakeover', 'Save the copy from before syncing', { cls: 'ghost' })}</div>` : ''}`)}
+    ${group('Install on iPhone', `<ol><li>Open this app's https web address in Safari.</li><li>Tap the Share button.</li><li>Tap "Add to Home Screen", then "Add".</li><li>Open it from the home screen and enter your data there.</li></ol>`)}
+    <p class="hint">PROJECT 2027 · version 1.3 · data format ${P27.SCHEMA_VERSION}</p>
+    <div class="card danger"><p>Erases everything on this phone.${who ? ' The online copy stays.' : ''}</p>${btn('reset', 'Reset all data', { cls: 'destructive' })}</div>`;
+}
+
+function renderSettings() {
+  const { lastExport } = state.settings;
+  const who = Sync.person();
+  const card = (title, body) => section(title, `<div class="card">${body}</div>`);
+  const both = state.profiles.every((p) => p.goals.length);
   return `${pageHead('Settings')}
-    ${Sync.on || Sync.error ? group('Account and sync', accountBody()) : ''}
-    ${group('Profile', `<p>Viewing <strong>${esc(profile().name)}</strong></p>
-      ${who ? '' : `<div class="buttons">${state.profiles.map((x) => btn('profile', esc(x.name), { arg: x.id, cls: 'toggle', extra: `aria-pressed="${x.id === state.activeProfileId}"` })).join('')}</div>`}
-      <form data-form="rename" novalidate class="inline-form">${field('Rename this profile', 'name', profile().name, { maxlength: 30 })}<button class="btn secondary">Rename</button></form>
-      <p class="hint">${who ? 'While you are signed in this device shows your profile only.' : 'Profiles are stored only on this device and browser. Anyone using this device can switch profiles.'}</p>`)}
-    ${group('Competition', pointsGroup())}
-    ${group('Preferences', selectField('Default goals view', 'goalsView', goalsView, [['list', 'List'], ['cards', 'Cards']], { 'data-change': 'goalsView' }))}
-    ${group('Backup', `<p class="muted">${lastExport ? `Last export: ${P27.formatDay(lastExport)}` : 'No backup exported yet.'}</p>
-      <p class="hint">A backup holds private notes, health and money figures in plain text. "Export JSON" holds both profiles on this device; "only" holds one person's, which is the file to hand over.${who ? ` Import replaces ${esc(profile().name)}'s profile only.` : ''}</p>
-      <div class="buttons">${btn('export', 'Export JSON')}${btn('import', 'Import JSON', { extra: 'id="import-btn"' })}</div>
-      <div class="buttons">${singles}</div>
-      ${Store.latestBackup('takeover') ? `<div class="buttons">${btn('exportTakeover', 'Export the copy saved before syncing', { cls: 'ghost' })}</div>` : ''}
+    ${Sync.on || Sync.error ? card('Account', accountBody()) : ''}
+    ${card('Backup', `<p class="muted">${lastExport ? `Last backup: ${short(lastExport)}` : 'No backup yet.'}</p>
+      <div class="buttons">${btn('export', 'Save backup')}${btn('import', 'Restore backup', { extra: 'id="import-btn"' })}</div>
+      <p class="hint">Backups include private notes, health and money. Keep them safe.${both ? ' Includes both people.' : ''}${who ? ' Restore replaces your goals only.' : ''}</p>
       <input type="file" id="import-file" accept=".json,application/json" data-change="importFile" hidden>
       ${ui.importError ? `<p class="error-text" role="alert">${icon('alert')} ${esc(ui.importError)}</p>` : ''}`)}
-    ${group('About', `<h3>Install on iPhone</h3><ol><li>Open this app's https web address in Safari.</li><li>Tap the Share button.</li><li>Tap "Add to Home Screen", then "Add".</li><li>Open it from the home screen and enter your data there.</li></ol>
-      <p class="muted">PROJECT 2027 · version 1.2 · data format ${P27.SCHEMA_VERSION}</p>`)}
-    ${group('Danger zone', `<p>Erase everything stored on this device.${who ? ' You will be signed out; the synced copy stays online.' : ''}</p>${btn('reset', 'Reset all data', { cls: 'destructive' })}`, 'danger')}`;
+    ${card('Your name', `<form data-form="rename" novalidate class="inline-form">${field('Your name', 'name', profile().name, { maxlength: 30 })}<button class="btn secondary">Save</button></form>
+      ${who ? '' : '<p class="hint">Anyone using this phone can see both profiles.</p>'}`)}
+    ${more('advanced', advanced(), 'Advanced')}`;
 }
 
 /* Competition: built only from P27.summary, never from raw goals. */
@@ -972,184 +1095,325 @@ function reviewForm(s) {
 }
 
 function renderCompete() {
-  const day = today();
-  const year = P27.yearInfo(day);
+  const year = P27.yearInfo(today());
   const synced = !!Sync.person();
-  const sides = synced ? Sync.sides() : state.profiles.map((p) => P27.summary(p, points(), day));
+  const sides = synced ? Sync.sides() : state.profiles.map((p) => P27.summary(p, points(), today()));
   const [a, b] = sides;
   const gap = Math.round(Math.abs(a.earned - b.earned) * 100) / 100;
   const waiting = sides.find((s) => s.waiting);
   const leader = gap && !waiting ? (a.earned > b.earned ? a : b) : null;
-  const updated = (s) => (s.at ? `<p class="hint">Last synced ${esc(new Date(s.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</p>` : '');
   const column = (s) => `<section class="card versus-col${leader === s ? ' leading' : ''}" data-profile="${s.id}">
       <h2>${esc(s.name)}</h2>
-      <p class="badge">${waiting ? '&nbsp;' : !leader ? 'Tied' : leader === s ? 'Leading' : '&nbsp;'}</p>
-      ${updated(s)}
-      ${s.stalePoints ? `<p class="hint">Still uses the old point values until ${esc(s.name)} next opens the app.</p>` : ''}
-      ${s.total ? `
-        <p class="metric">${P27.pts(s.earned)}</p><p class="muted">points of ${P27.num(s.possible)} possible (${P27.pctText(s.pointsPct)})</p>
-        <p><strong>${P27.pctText(s.completion)}</strong> overall completion</p>
-        <p><strong>${s.completed}/${s.total}</strong> fully completed</p>
-        <p><strong>${s.inProgress}</strong> in progress</p>
-        <dl>${P27.DIFFICULTIES.map((d) => `<div class="${d}"><dt>${difficultyTag(d)}</dt><dd>${P27.pctText(s.by[d].completion)} · ${s.by[d].completed}/${s.by[d].total} done</dd><dd>${P27.pts(s.by[d].earned)} of ${P27.num(s.by[d].possible)} pts</dd>${bar(s.by[d].completion, d, `${cap(d)} completion`)}</div>`).join('')}</dl>`
+      ${s.stalePoints ? `<p class="hint">Old point values until ${esc(s.name)} opens the app.</p>` : ''}
+      ${s.total ? `<p class="metric">${shortPts(s.earned)}</p><p class="muted">${s.completed} of ${s.total} done</p>`
       : s.waiting ? '<p class="muted">Nothing synced yet.</p>'
-        : `<p class="muted">No goals yet</p>${synced ? '' : btn('setup', `Set up ${esc(s.name)}'s goals`, { arg: s.id })}`}
+        : `<p class="muted">No goals yet</p>${synced ? '' : btn('setup', 'Set up', { arg: s.id, aria: `Set up ${s.name}'s goals` })}`}
     </section>`;
-  const accomplishments = (s) => `<div><h3>${esc(s.name)}</h3>${s.recent.length ? `<ul class="public">${s.recent.map((r) => `<li>${r.title === null ? `<span class="muted">${icon('lock')} Private goal</span>` : esc(r.title)} <span class="muted">${short(r.date)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing completed yet.</p>'}</div>`;
-  const card = (title, body) => `<section class="card"><h2 class="label">${title}</h2>${body}</section>`;
-  return `${pageHead(`${esc(a.name)} vs ${esc(b.name)}`, synced ? 'Synced between your devices.' : 'Local profiles on this device only.', { back: `<a class="btn ghost back" href="#/overview" aria-label="Back to Overview">${icon('left')}</a>` })}
-    <section class="card leader"><p class="leader-name">${waiting ? `Waiting for ${esc(waiting.name)} to sync` : leader ? `${esc(leader.name)} leads by ${P27.pts(gap)} points` : `Tied at ${P27.pts(a.earned)} points`}</p>
-      <p class="muted">${waiting ? '' : `Point difference ${P27.pts(gap)} · `}${plural(year.daysLeft, 'day')} left in 2027</p></section>
-    <div class="versus">${sides.map(column).join('')}</div>
-    ${card('Monthly progress (points at month end)', monthsSoFar() ? pairChart('Points at each month end', sides.map((s) => ({ name: s.name, values: s.monthly }))) : empty('Monthly points appear from January 2027.'))}
-    ${card('Recent accomplishments', `<div class="duo top">${sides.map(accomplishments).join('')}</div>`)}
-    ${synced ? '<p class="hint">"Review together" is for one shared device. While signed in, each of you sets your own percentages.</p>'
-      : `<details class="card review-together"${ui.reviewOpen ? ' open' : ''}><summary>Review together</summary>
+  const recent = (s) => `<div><h3>${esc(s.name)}</h3>${s.recent.length ? `<ul class="public">${s.recent.map((r) => `<li>${r.title === null ? `<span class="muted">${icon('lock')} Private goal</span>` : esc(r.title)} <span class="muted">${short(r.date)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>'}</div>`;
+  const cell = (s, text) => `<td>${s.total ? text(s) : ''}</td>`;
+  const row = (label, text) => `<tr><th scope="row">${label}</th>${sides.map((s) => cell(s, text)).join('')}</tr>`;
+  const table = `<table class="compare-table"><thead><tr><td></td>${sides.map((s) => `<th scope="col">${esc(s.name)}</th>`).join('')}</tr></thead><tbody>
+      ${P27.DIFFICULTIES.map((d) => row(difficultyTag(d), (s) => `${s.by[d].completed}/${s.by[d].total} done<br>${P27.pctText(s.by[d].completion)}<br>${P27.pts(s.by[d].earned)} pts`)).join('')}
+      ${row('Points possible', (s) => P27.num(s.possible))}
+      ${row('Of points', (s) => P27.pctText(s.pointsPct))}
+      ${row('Overall', (s) => P27.pctText(s.completion))}
+      ${row('In progress', (s) => s.inProgress)}</tbody></table>`;
+  const at = sides.map((s) => s.at).filter(Boolean).sort()[0];
+  const details = `${table}
+    ${monthsSoFar() ? chartCard('Points at month end', pairChart('Points at each month end', sides.map((s) => ({ name: s.name, values: s.monthly })))) : ''}
+    <p class="hint">Year: ${Math.floor(year.elapsed)}% gone</p>
+    ${at ? `<p class="hint">Updated ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</p>` : ''}
+    ${synced ? '' : `<details class="card review-together"${ui.reviewOpen ? ' open' : ''}><summary>Review together</summary>
       <p class="hint">Optional. Both of you do this together, on this device. It is not remote voting. An agreed percentage replaces the calculated one until the owner changes it. Private goals are not listed.</p>
-      ${sides.map(reviewForm).join('')}</details>`}
-    ${Sync.on && !synced ? '<p class="hint"><a href="#/settings">Sign in</a> to compare between two phones.</p>' : ''}`;
+      ${sides.map(reviewForm).join('')}</details>`}`;
+  return `${pageHead(`${esc(a.name)} vs ${esc(b.name)}`, { back: `<a class="btn ghost back" href="#/overview" aria-label="Back to Overview">${icon('left')}</a>` })}
+    <section class="card leader"><p class="leader-name">${waiting ? `Waiting for ${esc(waiting.name)} to sync` : leader ? `${esc(leader.name)} leads by ${shortPts(gap)}` : 'Tied'}</p>
+      <p class="muted">${daysLine(year)}</p></section>
+    <div class="versus">${sides.map(column).join('')}</div>
+    ${Sync.on && !synced ? '<p class="hint"><a href="#/settings">Sign in</a> to compare two phones.</p>' : ''}
+    <section class="card"><h2 class="label">Recently done</h2><div class="duo top">${sides.map(recent).join('')}</div></section>
+    ${more('compete', details)}`;
 }
 
-/* ---------- Goal sheet: detail, edit form and quick update ---------- */
+/* ---------- Goal sheet: update control, detail, edit form and quick update ---------- */
 
-/* Says so when a manual or agreed percentage is hiding tracked progress. */
-function overrideNote(goal) {
-  const { source, date } = P27.completion(goal);
-  if (source === 'carried') return `<p class="hint override-note">Carried over from your other device (${short(date)}); its details are not here. What you record on this device is not counted until you choose "Use calculated percentage".</p>`;
+/* The one line that says where a goal stands. Empty when there is nothing to report. */
+function progressLine(goal) {
+  const template = P27.templateOf(goal);
+  if (goal.type === 'completion') return goal.status === 'completed' ? '' : goal.status === 'in_progress' ? 'In progress' : 'Not started';
+  if (goal.type === 'milestone') return goal.milestones.length ? stepsText(goal) : '';
+  if (goal.type === 'habit') {
+    const s = P27.habitStats(goal, today());
+    return s.weekly ? weekText(s) : s.current ? `${plural(s.current, 'day')} in a row` : '';
+  }
+  if (goal.type === 'numerical') {
+    const entry = P27.currentEntry(goal);
+    if (template === 'loan') return entry ? `${P27.money(entry.value)} left` : '';
+    const value = (template === 'money' ? P27.earnings(goal) : entry?.value) ?? 0;
+    const { target, target2, unit } = goal.config;
+    if (P27.isDollars(goal)) return `${P27.money(value)}${target === null ? '' : ` of ${P27.money(target)}`}`;
+    const word = template === 'books' ? 'books' : template === 'coaches' ? 'coaches' : template === 'golfers' ? 'golfers' : unit;
+    if (template === 'books' && target !== null && value >= target && target2 !== null) return `${P27.num(value)} books · stretch ${P27.num(target2)}`;
+    return `${P27.num(value)}${target === null ? '' : ` of ${P27.num(target)}`}${word ? ` ${word}` : ''}`;
+  }
+  if (template === 'golf') {
+    const average = P27.scoringAverage(goal);
+    const { target } = goal.config;
+    const goalText = target === null ? '' : `goal under ${P27.num(target)}`;
+    return average === null ? cap(goalText || '') : [`${P27.formatAverage(average, target)} average`, goalText].filter(Boolean).join(' · ');
+  }
+  if (template === 'body') {
+    const targets = P27.bodyMetrics(goal).filter((m) => m.rule.target !== null).map((m) => withUnit(m.rule.target, m.unit)).join(', ');
+    const line = [bodyNow(goal), targets && `goal ${targets}`].filter(Boolean).join(' · ');
+    return line && cap(line);
+  }
+  const { direction, target, tolerance, min, max, unit } = goal.config;
+  const entry = P27.latest(goal.measurements.filter((m) => m.metric === 'main'));
+  let rule = '';
+  if (direction === 'range') rule = min === null || max === null ? '' : `${P27.num(min)} to ${P27.num(max)}`;
+  else if (target !== null) rule = `${direction === 'atmost' ? 'at most ' : ''}${P27.num(target)}${direction === 'exact' && tolerance ? ` ± ${P27.num(tolerance)}` : ''}`;
+  if (!entry) return rule && `Goal ${withUnitText(rule, unit)}`;
+  return [withUnit(entry.value, unit), rule && `goal ${rule}`].filter(Boolean).join(' · ');
+}
+const withUnitText = (text, unit) => `${text}${unit ? (unit === '%' ? '%' : ` ${unit}`) : ''}`;
+
+/* Says so when a hand-set or synced percentage is hiding updates. */
+function warning(goal) {
+  if (goal.status === 'completed') return '';
+  const { source, pct } = P27.completion(goal);
   const tracked = (goal.type === 'milestone' && goal.milestones.length) || (goal.type === 'habit' && goal.checkins.length);
-  if ((source !== 'manual' && source !== 'agreed') || !tracked) return '';
-  const calculated = P27.completion({ ...goal, overrides: [] }).pct;
-  return `<p class="hint override-note">Tracked progress (${P27.pctText(calculated)}) is not counted while the ${source} percentage is in use. Choose "Use calculated percentage" to count it.</p>`;
+  const text = source === 'carried' ? `Using ${P27.num(pct)}% from your other device, so updates don't count.`
+    : !tracked ? '' : source === 'manual' ? `You set ${P27.num(pct)}% by hand, so updates don't count.`
+      : source === 'agreed' ? `You both agreed on ${P27.num(pct)}%, so updates don't count.` : '';
+  return text ? `<div class="override-note"><p>${text}</p>${btn('clearOverride', 'Count my updates', { id: goal.id })}</div>` : '';
 }
 
-/* What the goal is worth right now and which percentage is in use. */
-function scoreBlock(goal) {
-  const c = P27.completion(goal);
-  const manual = c.source === 'manual' || c.source === 'agreed' || c.source === 'carried';
-  return `<div class="card score">
-    <p class="status-line"><span>Completion <strong>${manual ? `${P27.num(c.pct)}%` : P27.pctText(c.pct)}</strong></span><span><strong>${P27.pts(P27.goalPoints(goal, points()))}</strong> of ${P27.num(points()[goal.difficulty])} pts</span></p>
-    <p class="hint source">${percentSource(c.source, c.date)}${goal.archived ? ' · archived goals do not count' : ''}</p>
-    ${c.note ? `<p class="hint">${esc(c.note)}</p>` : ''}
-    ${overrideNote(goal)}
-    ${c.source === 'carried' ? btn('clearOverride', 'Use calculated percentage', { id: goal.id, cls: 'ghost' }) : ''}
-    ${goal.type === 'habit' && c.source === 'calculated' ? `<p class="hint">Completion is the share of every ${goal.config.frequency === 'weekly' ? 'week' : 'day'} in 2027. Consistency below covers only the time so far.</p>` : ''}
-  </div>`;
+/* Starting values that points depend on: the edit form's field name, and whether anything is logged yet. */
+function missingStarts(goal) {
+  const template = P27.templateOf(goal);
+  if (goal.status === 'completed') return [];
+  if (template === 'loan') return goal.config.baseline === null ? [{ field: 'loanStart', logged: goal.log.length }] : [];
+  if (goal.type !== 'performance') return [];
+  if (template === 'golf') return goal.config.baseline === null ? [{ field: 'golfBaseline', logged: goal.rounds.length }] : [];
+  const logged = (metric) => goal.measurements.filter((m) => m.metric === metric).length;
+  if (template === 'body') return ['weight', 'fat'].filter((k) => goal.config[k].baseline === null).map((k) => ({ field: `${k}Baseline`, metric: k, logged: logged(k) }));
+  return goal.config.baseline === null ? [{ field: 'baseline', logged: logged('main') }] : [];
 }
 
-function overrideBlock(goal) {
-  if (!P27.MANUAL_TYPES.includes(goal.type) || goal.status === 'completed') return '';
-  const manual = !['calculated', 'carried'].includes(P27.completion(goal).source);
-  return `<div class="override"><form data-form="override" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Manual percentage (0 to 100)', 'pct', '')}<button class="btn secondary">Set</button></form>
-    ${manual ? btn('clearOverride', 'Use calculated percentage', { id: goal.id, cls: 'ghost' }) : ''}</div>`;
+function missingTarget(goal) {
+  if (goal.type !== 'performance' || goal.status === 'completed') return '';
+  const template = P27.templateOf(goal);
+  const c = goal.config;
+  if (template === 'body') return ['weight', 'fat'].map((k) => (c[k].target === null ? `${k}Target` : '')).find(Boolean) || '';
+  if (template === 'golf') return c.target === null ? 'golfTarget' : '';
+  if (c.direction === 'range') return c.min === null || c.max === null ? 'min' : '';
+  return c.target === null ? 'perfTarget' : '';
 }
 
-/* Check-ins for a milestone goal: streak and consistency only. */
-const practiceBlock = (goal) => (P27.templateOf(goal) === 'practice' ? section('Practice check-ins', `<p class="hint">Streak and consistency are for you. They never add points; the milestones do.</p>${habitControl(goal)}`) : '');
+function startsOnTarget(goal) {
+  if (goal.type !== 'performance' || goal.status === 'completed') return false;
+  const template = P27.templateOf(goal);
+  if (template === 'body') return P27.bodyMetrics(goal).every((m) => m.baselineInTarget);
+  return goal.config.baseline !== null && P27.measure(goal.config.baseline, goal.config.baseline, goal.config, template === 'golf').baselineInTarget;
+}
 
-function milestonesBlock(goal) {
+/* A form for the main screen: saves a new entry dated today. */
+const mainForm = (form, goal, body, cls = '') => `<form data-form="${form}" data-id="${esc(goal.id)}" class="update-form ${cls}" novalidate>${body}</form>`;
+const saveButton = (label = 'Save') => `<button class="btn primary">${label}</button>`;
+const startField = (label, name) => `<div class="start-field">${numberField(label, name, '', { hint: 'Optional. Needed for points.' })}</div>`;
+const bigButton = (act, label, goal, options = {}) => btn(act, label, { id: goal.id, cls: 'primary wide big', ...options });
+const locked = (text) => `<p class="muted">${text}</p>`;
+
+/* The one control that updates a goal. `asked` lists the starting values it asks for. */
+function primaryControl(goal) {
+  const template = P27.templateOf(goal);
+  const day = today();
+  const before = day < P27.YEAR_START;
+  const entry = P27.currentEntry(goal);
+  const closed = before ? locked('Opens Jan 1.') : day > P27.YEAR_END ? locked('2027 is over.') : '';
+  const starts = missingStarts(goal).filter((s) => !s.logged);
+  const asks = (name, label) => (starts.some((s) => s.field === name) ? startField(label, name === 'weightBaseline' || name === 'fatBaseline' ? name : 'start') : '');
+
+  if (goal.type === 'completion') return ui.quick && goal.status !== 'completed' ? bigButton('complete', 'Mark complete', goal) : '';
+  if (goal.type === 'habit') {
+    const done = goal.checkins.includes(day);
+    return closed || btn('checkin', done ? `Done ${icon('check')}` : 'Done today', { id: goal.id, cls: `big-check wide ${done ? 'primary' : 'secondary'}`, extra: `aria-pressed="${done}"` });
+  }
+  if (goal.type === 'milestone') {
+    const practice = template === 'practice';
+    const done = goal.checkins.includes(day);
+    const toggle = !practice ? '' : closed || btn('checkin', done ? `Practiced today ${icon('check')}` : 'Practiced today', { id: goal.id, cls: `big-check wide ${done ? 'primary' : 'secondary'}`, extra: `aria-pressed="${done}"` });
+    if (!goal.milestones.length) {
+      return `${toggle}<form data-form="step" data-id="${esc(goal.id)}" data-slot="first" class="update-form" novalidate>${field('First step', 'step', '', { maxlength: 200, autocomplete: 'off' })}${saveButton('Add')}</form>`;
+    }
+    const next = goal.milestones.filter((m) => !m.done).slice(0, practice ? 1 : 3);
+    return toggle + next.map((m) => btn('toggleStep', `<span class="box" aria-hidden="true"></span><span>${practice ? 'Next step: ' : ''}${esc(m.title)}</span>`, { id: goal.id, arg: m.id, cls: 'secondary wide next-step', extra: 'aria-pressed="false"' })).join('');
+  }
+  if (template === 'money') {
+    if (before) return closed;
+    return goal.income.length
+      ? mainForm('income', goal, `${numberField('Add money ($)', 'amount', '')}${saveButton()}`)
+      : mainForm('earnings', goal, `${numberField('Earned so far ($)', 'total', '')}${saveButton()}`);
+  }
+  // A starting value is asked directly under the main field, so Save stays last.
+  const withStart = (form, fields, start, label, cls = '') => mainForm(form, goal, `${fields}${start}${saveButton(label)}`, `${cls}${start ? ' asking' : ''}`);
+  if (template === 'golf') {
+    return before ? closed : withStart('round', numberField('Round score', 'score', ''), asks('golfBaseline', 'Your average before 2027?'), 'Save round');
+  }
+  if (goal.type === 'numerical') {
+    if (template === 'loan') return withStart('value', numberField('Balance now ($)', 'value', ''), asks('loanStart', 'How much did you owe at the start? ($)'));
+    if (template === 'books') return bigButton('step', '+1 book', goal, { arg: 1 });
+    if (template === 'coaches') return bigButton('step', '+1 coach', goal, { arg: 1 });
+    if (template === 'golfers') return `${mainForm('value', goal, `${numberField('Golfers now', 'value', '')}${saveButton()}`)}<p class="hint">Don't count coach students.</p>`;
+    if (P27.isDollars(goal)) return mainForm('value', goal, `${numberField('Total now ($)', 'value', '')}${saveButton()}`);
+    if (goal.config.target !== null && goal.config.target <= 50) return bigButton('step', '+1', goal, { arg: 1, aria: `Add 1: ${goal.title}` });
+    return mainForm('value', goal, `${numberField('Total now', 'value', '')}${saveButton()}`);
+  }
+  if (template === 'body') {
+    let start = `${asks('weightBaseline', 'Starting weight (lb)')}${asks('fatBaseline', 'Starting body fat (%)')}`;
+    // Before the first entry the two current values stand alone; the starting ones are one tap away.
+    if (start && !goal.measurements.length) {
+      start = `<details class="starts" data-more="starts"${ui.more.starts ? ' open' : ''}><summary id="more-starts">Add starting numbers (optional)</summary><div>${start}</div></details>`;
+    }
+    return withStart('body', `${numberField('Weight (lb)', 'weight', '')}${numberField('Body fat (%)', 'fat', '')}`, start, 'Save', 'pair');
+  }
+  const unit = goal.config.unit;
+  return withStart('measure', numberField(unit ? `Latest (${esc(unit)})` : 'Latest number', 'value', ''), asks('baseline', `Where did you start?${unit ? ` (${esc(unit)})` : ''}`));
+}
+
+/* Progress line, bar, warnings, links and the control: shared by the goal screen and Quick update. */
+function updateArea(goal) {
+  const done = goal.status === 'completed';
+  const line = progressLine(goal);
+  // A start is asked beside the control while nothing is logged; otherwise it is a link.
+  const askable = !(P27.templateOf(goal) === 'golf' && today() < P27.YEAR_START);
+  const later = missingStarts(goal).find((s) => s.logged || !askable);
+  const target = missingTarget(goal);
+  const editLink = (label, name) => btn('edit', label, { id: goal.id, arg: name, cls: 'ghost link' });
+  return `${line ? `<p class="progress-line">${esc(line)}</p>` : ''}
+    ${bar(P27.progress(goal, today()).pct)}
+    ${later ? editLink('Add your start for points', later.field) : ''}
+    ${target ? editLink('Set a target', target) : ''}
+    ${startsOnTarget(goal) ? '<p class="muted">Already on target. Use Mark complete.</p>' : ''}
+    ${warning(goal)}
+    ${done ? '' : `<div class="primary-control">${primaryControl(goal)}</div>`}`;
+}
+
+function stepsBlock(goal) {
   const list = goal.milestones.map((m, i) => `<li class="milestone">
-      ${btn('toggleStep', icon('check'), { id: goal.id, arg: m.id, cls: `check${m.done ? ' on' : ''}`, aria: `${m.done ? 'Mark not done' : 'Mark done'}: ${m.title}`, extra: `aria-pressed="${m.done}"` })}
+      ${btn('toggleStep', icon('check'), { id: goal.id, arg: m.id, cls: `check${m.done ? ' on' : ''}`, aria: `${m.done ? 'Mark not done' : 'Mark done'}: ${m.title}`, extra: `aria-pressed="${m.done}" data-slot="list"` })}
       <textarea id="step-${esc(m.id)}" rows="${Math.ceil(m.title.length / 30) || 1}" maxlength="200" aria-label="Step ${i + 1}" data-change="renameStep" data-id="${esc(goal.id)}" data-arg="${esc(m.id)}">${esc(m.title)}</textarea>
       <span class="step-tools">${btn('stepUp', icon('up'), { id: goal.id, arg: m.id, cls: 'icon-btn', aria: `Move step up: ${m.title}`, disabled: i === 0 })}${btn('stepDown', icon('down'), { id: goal.id, arg: m.id, cls: 'icon-btn', aria: `Move step down: ${m.title}`, disabled: i === goal.milestones.length - 1 })}${btn('deleteStep', icon('x'), { id: goal.id, arg: m.id, cls: 'icon-btn', aria: `Delete step: ${m.title}` })}</span></li>`).join('');
-  const count = goal.milestones.filter((m) => m.done).length;
-  return section('Milestones', `${goal.milestones.length ? `<p class="muted">${count} of ${goal.milestones.length} complete</p><ul class="milestones">${list}</ul>` : empty('Add the first step.')}
-    <form data-form="step" data-id="${esc(goal.id)}" class="inline-form" novalidate>${field('New step', 'step', '', { maxlength: 200, autocomplete: 'off' })}<button class="btn secondary">Add step</button></form>`);
+  return `${goal.milestones.length ? `<ul class="milestones">${list}</ul>` : ''}
+    <form data-form="step" data-id="${esc(goal.id)}" data-slot="list" class="inline-form" novalidate>${field('New step', 'step', '', { maxlength: 200, autocomplete: 'off' })}<button class="btn secondary">Add step</button></form>`;
 }
 
-function valueControl(goal) {
+/* A form inside More: with an entry id it corrects that entry, otherwise it adds one. */
+function moreForm(form, goal, body, { slot = 'more', entry = null, label = 'Save' } = {}) {
+  return `<form data-form="${form}" data-id="${esc(goal.id)}" data-slot="${entry ? `edit-${esc(entry.id)}` : slot}"${entry ? ` data-entry="${esc(entry.id)}"` : ''} novalidate>${body}
+    <div class="buttons"><button class="btn secondary">${entry ? 'Save changes' : label}</button>${entry ? btn('cancelEntry', 'Cancel', { cls: 'ghost' }) : ''}</div></form>`;
+}
+const dayField = (value, min = P27.YEAR_START) => field('Date', 'date', value, { type: 'date', min, max: [today(), P27.YEAR_END].sort()[0] });
+const oldDayField = (value) => field('Date', 'date', value, { type: 'date', max: today() });
+
+/* The correction form for one history entry. */
+function entryForm(goal, list, e) {
+  if (list === 'income') return moreForm('income', goal, `<div class="duo">${numberField('Amount', 'amount', e.amount)}${dayField(e.date)}</div>${field('Source', 'source', e.source, { maxlength: 120 })}`, { entry: e });
+  if (list === 'rounds') return moreForm('round', goal, `<div class="duo">${numberField('Score', 'score', e.score, { inputmode: 'numeric' })}${dayField(e.date)}</div>${field('Tournament', 'tournament', e.tournament, { maxlength: 120 })}${field('Course', 'course', e.course, { maxlength: 120 })}`, { entry: e });
+  if (list === 'measurements') {
+    const metric = e.metric === 'main' ? '' : selectField('Measurement', 'metric', e.metric, [['weight', 'Weight (lb)'], ['fat', 'Body fat (%)']]);
+    return moreForm('measure', goal, `${metric}<div class="duo">${numberField('Value', 'value', e.value)}${oldDayField(e.date)}</div>`, { entry: e });
+  }
   const template = P27.templateOf(goal);
+  if (template === 'golfers') return moreForm('value', goal, `<div class="duo">${field('Month', 'month', e.month || e.date.slice(0, 7), { type: 'month', max: today().slice(0, 7) })}${numberField('Total golfers', 'value', e.value)}</div>`, { entry: e });
+  if (template === 'coaches') return moreForm('value', goal, `<div class="duo">${numberField('Coaches', 'value', e.value)}${numberField('Students', 'students', e.students)}</div>${oldDayField(e.date)}`, { entry: e });
+  return moreForm('value', goal, `<div class="duo">${numberField(template === 'loan' ? 'Remaining balance' : P27.isDollars(goal) ? 'Amount' : 'Value', 'value', e.value)}${oldDayField(e.date)}</div>`, { entry: e });
+}
+
+/* Everything a goal type offers beyond its one main control. */
+function typeExtras(goal) {
+  const template = P27.templateOf(goal);
+  const day = today();
+  const before = day < P27.YEAR_START;
   const entry = P27.currentEntry(goal);
   const value = entry ? entry.value : 0;
-  const editing = goal.log.find((e) => e.id === ui.entryId);
-  const stepper = `<div class="stepper">${btn('step', '−1', { id: goal.id, arg: -1, aria: 'Subtract 1', disabled: value < 1 })}<strong>${entry ? P27.num(entry.value) : '—'}</strong>${btn('step', '+1', { id: goal.id, arg: 1, aria: 'Add 1' })}</div>`;
-  const form = (body, label) => `<form data-form="value" data-id="${esc(goal.id)}" novalidate>${body}<div class="buttons"><button class="btn primary">${label}</button>${editing ? btn('cancelEntry', 'Cancel', { cls: 'ghost' }) : ''}</div></form>`;
-  const dateField = editing ? field('Date', 'date', editing.date, { type: 'date', max: today() }) : '';
-  if (template === 'coaches') {
-    const students = entry?.students ?? null;
-    return stepper + form(`<div class="duo">${numberField('Active coaches', 'value', editing ? editing.value : entry?.value)}${numberField('Coach-referred students', 'students', editing ? editing.students : students)}</div>${dateField}`, editing ? 'Save changes' : 'Save')
-      + `<p>Average students per coach: <strong>${entry && entry.value > 0 ? P27.num((students || 0) / entry.value, 1) : '—'}</strong></p>
-        <p class="muted">Coaches ${entry ? P27.num(entry.value) : '—'} / ${P27.num(goal.config.target ?? 0)}</p>${bar(goal.config.target ? Math.min(100, (value / goal.config.target) * 100) : 0, '', 'Coaches')}
-        <p class="muted">Students ${students === null ? '—' : P27.num(students)} / ${P27.num(goal.config.target2 ?? 0)} (approximate)</p>${bar(goal.config.target2 ? Math.min(100, ((students || 0) / goal.config.target2) * 100) : 0, '', 'Students')}`;
-  }
-  if (template === 'loan') {
+  const done = goal.status === 'completed';
+  // A finished goal keeps its control here, out of the way.
+  const main = done ? primaryControl(goal) : '';
+  const stepButton = (by, label, extra = '') => btn('step', label, { id: goal.id, arg: by, aria: by < 0 ? 'Subtract 1' : 'Add 1', disabled: by < 0 && value < 1, extra });
+  const setTotal = () => moreForm('value', goal, numberField('Set total', 'value', ''), { slot: 'total' });
+  let body = '';
+  if (goal.type === 'completion') {
+    body = `<div class="segmented" role="group" aria-label="Status">${[['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
+      .map(([v, t]) => btn('setStatus', t, { id: goal.id, arg: v, cls: 'segment', extra: `aria-pressed="${goal.status === v}"` })).join('')}</div>`;
+  } else if (goal.type === 'habit' || template === 'practice') {
+    body = habitExtras(goal);
+  } else if (template === 'money') {
+    const { netStart, netCurrent, manual } = goal.money;
+    const netChange = netStart === null || netCurrent === null ? null : netCurrent - netStart;
+    const clear = !goal.income.length && manual !== null && !before ? `<div class="buttons">${btn('clearTotal', 'Clear total', { id: goal.id })}</div>` : '';
+    const income = before ? '' : moreForm('income', goal, `<div class="duo">${numberField('Amount', 'amount', '')}${dayField(entryDay())}</div>${field('Source', 'source', '', { maxlength: 120 })}`, { label: 'Add income' });
+    body = `${clear}${income}<h4 class="label">Net worth</h4>
+      <form data-form="networth" data-id="${esc(goal.id)}" novalidate><div class="duo">${field('Start', 'netStart', netStart ?? '', { inputmode: 'text', autocomplete: 'off' })}${field('Now', 'netCurrent', netCurrent ?? '', { inputmode: 'text', autocomplete: 'off' })}</div>
+      ${netChange === null ? '' : `<p>Change: <strong>${netChange > 0 ? '+' : ''}${P27.money(netChange)}</strong></p>`}
+      <button class="btn secondary">Save net worth</button></form>`;
+  } else if (template === 'golf') {
+    body = before ? '' : moreForm('round', goal, `<div class="duo">${numberField('Score', 'score', '', { inputmode: 'numeric' })}${dayField(entryDay())}</div>${field('Tournament', 'tournament', '', { maxlength: 120 })}${field('Course', 'course', '', { maxlength: 120 })}`, { label: 'Add round' });
+  } else if (goal.type === 'performance') {
+    const details = template !== 'body' ? '' : P27.bodyMetrics(goal).map((m) => `<div><h4 class="label">${m.label}</h4>
+      <p class="muted">${[`Target ${esc(P27.targetText(m.rule, m.unit))}`, m.baseline === null ? '' : `Start ${P27.num(m.baseline)}`].filter(Boolean).join(' · ')}</p>${bar(m.pct, '', m.label)}${standing(m, m.current, m.rule)}</div>`).join('');
+    const p = P27.progress(goal, day);
+    const metric = template === 'body' ? selectField('Measurement', 'metric', 'weight', [['weight', 'Weight (lb)'], ['fat', 'Body fat (%)']]) : '';
+    body = `${details}${template === 'body' ? '' : standing(p, p.value, goal.config)}
+      ${moreForm('measure', goal, `${metric}<div class="duo">${numberField('Value', 'value', '')}${oldDayField(entryDay())}</div>`, { label: 'Add with date' })}`;
+  } else if (template === 'loan') {
     const start = goal.config.baseline;
-    return `<p class="metric">${entry ? P27.money(entry.value) : '—'}</p><p class="muted">remaining balance</p>
-      <form data-form="loanStart" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Starting balance', 'start', start)}<button class="btn secondary">Save</button></form>
-      ${form(`<div class="duo">${numberField('Remaining balance', 'value', editing ? editing.value : '')}${field('Date', 'date', editing?.date || today(), { type: 'date', max: today() })}</div>`, editing ? 'Save changes' : 'Log balance')}
-      <p>Paid off: <strong>${start > 0 && entry ? `${P27.money(Math.max(0, start - entry.value))} of ${P27.money(start)}` : '—'}</strong></p>`;
+    body = `<form data-form="loanStart" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Start balance', 'start', start)}<button class="btn secondary">Save</button></form>
+      ${moreForm('value', goal, `<div class="duo">${numberField('Remaining balance', 'value', '')}${oldDayField(entryDay())}</div>`, { label: 'Add with date' })}
+      ${start > 0 && entry ? `<p>Paid off: <strong>${P27.money(Math.max(0, start - entry.value))} of ${P27.money(start)}</strong></p>` : ''}`;
+  } else if (template === 'books') {
+    const { target, target2 } = goal.config;
+    body = `<div class="inline-form">${field('Title', 'bookTitle', '', { maxlength: 200, autocomplete: 'off' })}${stepButton(1, '+1 book', 'data-title="1"')}</div>
+      <div class="buttons">${stepButton(-1, '−1')}</div>${setTotal()}
+      <div class="books-bar">${bar(Math.min(100, (value / (target2 || 10)) * 100), '', 'Books toward stretch target')}${target2 > target ? `<span class="tick" style="left:${(target / target2) * 100}%"></span>` : ''}</div>
+      ${target2 !== null && value >= target2 ? '<p class="note-ok">Stretch target reached.</p>' : ''}`;
+  } else if (template === 'coaches') {
+    const students = entry?.students ?? null;
+    const goalStudents = goal.config.target2;
+    body = `<div class="buttons">${stepButton(-1, '−1')}</div>
+      ${moreForm('value', goal, `<div class="duo">${numberField('Coaches', 'value', entry?.value)}${numberField('Students', 'students', students)}</div>`)}
+      ${students === null ? '' : `<p class="muted">${P27.num(students)}${goalStudents === null ? '' : ` of ${P27.num(goalStudents)}`} students</p>${bar(goalStudents ? Math.min(100, (students / goalStudents) * 100) : 0, '', 'Students')}`}
+      ${entry && entry.value > 0 ? `<p>Average students per coach: <strong>${P27.num((students || 0) / entry.value, 1)}</strong></p>` : ''}`;
+  } else if (template === 'golfers') {
+    body = `<div class="buttons">${stepButton(-1, '−1')}${stepButton(1, '+1')}</div>
+      ${moreForm('value', goal, `<div class="duo">${field('Month', 'month', today().slice(0, 7), { type: 'month', max: today().slice(0, 7) })}${numberField('Total golfers', 'value', '')}</div>`, { label: 'Log month' })}`;
+  } else if (goal.type === 'numerical' && !P27.isDollars(goal)) {
+    const small = goal.config.target !== null && goal.config.target <= 50;
+    body = small ? `<div class="buttons">${stepButton(-1, '−1')}</div>${setTotal()}` : `<div class="buttons">${stepButton(-1, '−1')}${stepButton(1, '+1')}</div>`;
   }
-  if (P27.isDollars(goal)) {
-    return `<p class="metric">${entry ? P27.money(entry.value) : '—'}</p><p class="muted">of ${goal.config.target === null ? '—' : P27.money(goal.config.target)}</p>
-      ${form(`${numberField(editing ? 'Amount' : 'Current amount', 'value', editing ? editing.value : '')}${dateField}`, editing ? 'Save changes' : 'Save')}`;
-  }
-  if (template === 'golfers') {
-    return stepper + form(`<div class="duo">${field('Month', 'month', editing ? editing.month : today().slice(0, 7), { type: 'month', max: today().slice(0, 7) })}${numberField('Total golfers', 'value', editing ? editing.value : '')}</div>`, editing ? 'Save changes' : 'Log month')
-      + '<p class="hint">Exclude coach-referred students.</p>';
-  }
-  const books = template === 'books';
-  return `${stepper}${books ? `${field('Book title (optional, used by +1)', 'bookTitle', '', { maxlength: 200, autocomplete: 'off' })}` : ''}
-    ${form(`${numberField(editing ? 'Value' : 'Set value', 'value', editing ? editing.value : '')}${dateField}`, editing ? 'Save changes' : 'Save')}
-    ${books ? `<div class="books-bar">${bar(Math.min(100, (value / (goal.config.target2 || 10)) * 100), '', 'Books toward stretch target')}${goal.config.target2 > goal.config.target ? `<span class="tick" style="left:${(goal.config.target / goal.config.target2) * 100}%"></span>` : ''}</div>
-      <p class="muted">Minimum ${P27.num(goal.config.target ?? 0)} · Stretch ${P27.num(goal.config.target2 ?? 0)}</p>
-      ${goal.config.target2 !== null && value >= goal.config.target2 ? '<p class="note-ok">Stretch target reached.</p>' : ''}` : ''}`;
+  return main + body;
 }
 
-function moneyControl(goal) {
-  const total = P27.earnings(goal);
-  const editing = goal.income.find((e) => e.id === ui.entryId);
-  const { netStart, netCurrent } = goal.money;
-  const netChange = netStart === null || netCurrent === null ? null : netCurrent - netStart;
-  const before = today() < P27.YEAR_START;
-  const last = [today(), P27.YEAR_END].sort()[0];
-  return `<div class="card"><h3 class="label">Earnings in 2027</h3>
-      <p class="metric">${total === null ? '—' : P27.money(total)}</p><p class="muted">of ${goal.config.target === null ? '—' : P27.money(goal.config.target)}</p>
-      ${before ? '<p class="hint">Earnings tracking opens Jan 1.</p>' : `
-      ${goal.income.length ? '<p class="hint">Total is the sum of your income entries.</p>' : `<form data-form="earnings" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Total earned so far', 'total', goal.money.manual)}<button class="btn secondary">Save total</button></form>`}
-      <form data-form="income" data-id="${esc(goal.id)}" novalidate><div class="duo">${numberField(editing ? 'Amount' : 'Income amount', 'amount', editing?.amount)}${field('Date', 'date', editing?.date || last, { type: 'date', min: P27.YEAR_START, max: last })}</div>
-        ${field('Source', 'source', editing?.source || '', { maxlength: 120 })}<div class="buttons"><button class="btn primary">${editing ? 'Save changes' : 'Add income'}</button>${editing ? btn('cancelEntry', 'Cancel', { cls: 'ghost' }) : ''}</div></form>`}
-    </div>
-    <div class="card"><h3 class="label">Net worth</h3>
-      <form data-form="networth" data-id="${esc(goal.id)}" novalidate><div class="duo">${field('Starting', 'netStart', netStart ?? '', { inputmode: 'text', autocomplete: 'off' })}${field('Current', 'netCurrent', netCurrent ?? '', { inputmode: 'text', autocomplete: 'off' })}</div>
-      <p>Change: <strong>${netChange === null ? '—' : `${netChange > 0 ? '+' : ''}${P27.money(netChange)}`}</strong></p>
-      <button class="btn secondary">Save net worth</button></form>
-      <p class="hint">Net worth is tracked separately and does not count toward earnings.</p></div>`;
-}
-
-function golfControl(goal) {
-  const average = P27.scoringAverage(goal);
-  const editing = goal.rounds.find((e) => e.id === ui.entryId);
-  const count = P27.roundsIn2027(goal).length;
-  const last = [today(), P27.YEAR_END].sort()[0];
-  return `<p class="metric">${average === null ? '—' : P27.formatAverage(average, goal.config.target)}</p>
-    <p class="muted">scoring average over ${plural(count, 'round')} · target below ${goal.config.target === null ? '—' : P27.num(goal.config.target)}</p>
-    ${today() < P27.YEAR_START ? '<p class="hint">Round logging opens Jan 1.</p>' : `<form data-form="round" data-id="${esc(goal.id)}" novalidate>
-      <div class="duo">${numberField('Score', 'score', editing?.score, { inputmode: 'numeric' })}${field('Date', 'date', editing?.date || last, { type: 'date', min: P27.YEAR_START, max: last })}</div>
-      ${field('Tournament', 'tournament', editing?.tournament || '', { maxlength: 120 })}${field('Course', 'course', editing?.course || '', { maxlength: 120 })}
-      <div class="buttons"><button class="btn primary">${editing ? 'Save changes' : 'Add round'}</button>${editing ? btn('cancelEntry', 'Cancel', { cls: 'ghost' }) : ''}</div></form>`}`;
-}
-
-function measureControl(goal) {
-  const template = P27.templateOf(goal);
-  const editing = goal.measurements.find((e) => e.id === ui.entryId);
-  const unit = goal.config.unit;
-  let summary;
-  if (template === 'body') {
-    summary = P27.bodyMetrics(goal).map((m) => `<div class="card"><h3 class="label">${m.label}</h3>
-      <p class="metric">${m.current === null ? '—' : P27.num(m.current)} <small>${m.unit}</small></p>
-      <p class="muted">Target ${esc(P27.targetText(m.rule, m.unit))} · Start ${m.baseline === null ? '—' : P27.num(m.baseline)}</p>
-      ${bar(m.pct, '', m.label)}${standing(m, m.current, m.rule)}
-      ${m.baseline === null ? btn('edit', 'Set starting value', { id: goal.id, cls: 'ghost' }) : ''}</div>`).join('');
-  } else {
-    const p = P27.progress(goal, today());
-    summary = `<p class="metric">${esc(p.metric)}</p>
-      <p class="muted">Target: ${esc(P27.targetText(goal.config, unit))} · Start: ${goal.config.baseline === null ? '—' : P27.num(goal.config.baseline)}</p>
-      ${standing(p, p.value, goal.config)}
-      ${goal.config.baseline === null ? btn('edit', 'Set starting value', { id: goal.id, cls: 'ghost' }) : ''}`;
+function habitExtras(goal) {
+  const day = today();
+  const practice = goal.type !== 'habit';
+  const s = P27.habitStats(goal, day);
+  ui.calMonth ||= monthKey(Math.max(monthsSoFar(), 1) - 1);
+  const first = `${ui.calMonth}-01`;
+  const month = Number(ui.calMonth.slice(5));
+  let cells = '<span></span>'.repeat(P27.weekday(first));
+  for (let d = first; d.startsWith(ui.calMonth); d = P27.addDays(d, 1)) {
+    const checked = goal.checkins.includes(d);
+    const closed = d > day || d > P27.YEAR_END || d < P27.YEAR_START;
+    cells += btn('calDay', `${Number(d.slice(8))}${checked ? icon('check') : ''}`, { id: goal.id, arg: d, cls: `cal-day${checked ? ' on' : ''}${d === day ? ' today' : ''}`, disabled: closed, aria: `${short(d)}, ${checked ? 'done' : 'not done'}`, extra: `aria-pressed="${checked}"` });
   }
-  return `${summary}<form data-form="measure" data-id="${esc(goal.id)}" novalidate>
-    ${template === 'body' ? selectField('Measurement', 'metric', editing?.metric || 'weight', [['weight', 'Weight (lb)'], ['fat', 'Body fat (%)']]) : ''}
-    <div class="duo">${numberField('Value', 'value', editing?.value)}${field('Date', 'date', editing?.date || today(), { type: 'date', max: today() })}</div>
-    <div class="buttons"><button class="btn primary">${editing ? 'Save changes' : 'Log entry'}</button>${editing ? btn('cancelEntry', 'Cancel', { cls: 'ghost' }) : ''}</div></form>`;
+  const unit = s.weekly ? 'week' : 'day';
+  return `${practice ? '<p class="hint">Practice adds no points.</p>' : ''}
+    <div class="stats"><p><strong>${s.current}</strong><span>${unit} streak</span></p><p><strong>${s.longest}</strong><span>longest</span></p>${s.consistency === null ? '' : `<p><strong>${P27.pctText(s.consistency)}</strong><span>consistency</span></p>`}</div>
+    <p class="muted">${s.weekly ? `${goal.config.perWeek} per week` : 'Every day'}</p>
+    ${goal.config.definition ? `<p><span class="label">What counts</span><br>${esc(goal.config.definition)}</p>` : btn('edit', 'Add what counts', { id: goal.id, arg: 'definition', cls: 'ghost' })}
+    <div class="calendar"><div class="cal-head">${btn('calPrev', icon('left'), { cls: 'icon-btn', aria: 'Previous month', disabled: month === 1 })}<strong>${P27.formatDay(first, { month: 'long', year: 'numeric' })}</strong>${btn('calNext', icon('right'), { cls: 'icon-btn', aria: 'Next month', disabled: month === 12 })}</div>
+      <div class="cal-grid">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((n) => `<span class="cal-name" aria-hidden="true">${n}</span>`).join('')}${cells}</div></div>`;
 }
 
 /* Neutral wording about where a measurement sits. */
@@ -1161,48 +1425,14 @@ function standing(result, current, rule) {
   return rule.target === null ? '' : `<p class="muted">${P27.num(Math.abs(current - rule.target))} from target</p>`;
 }
 
-function habitControl(goal) {
-  const day = today();
-  const s = P27.habitStats(goal, day);
-  const open = day >= P27.YEAR_START && day <= P27.YEAR_END;
-  const done = goal.checkins.includes(day);
-  ui.calMonth ||= monthKey(Math.max(monthsSoFar(), 1) - 1);
-  const first = `${ui.calMonth}-01`;
-  const month = Number(ui.calMonth.slice(5));
-  let cells = '<span></span>'.repeat(P27.weekday(first));
-  for (let d = first; d.startsWith(ui.calMonth); d = P27.addDays(d, 1)) {
-    const checked = goal.checkins.includes(d);
-    const locked = d > day || d > P27.YEAR_END || d < P27.YEAR_START;
-    cells += btn('calDay', `${Number(d.slice(8))}${checked ? icon('check') : ''}`, { id: goal.id, arg: d, cls: `cal-day${checked ? ' on' : ''}${d === day ? ' today' : ''}`, disabled: locked, aria: `${short(d)}, ${checked ? 'done' : 'not done'}`, extra: `aria-pressed="${checked}"` });
-  }
-  const unit = s.weekly ? 'week' : 'day';
-  return `${btn('checkin', `${icon('check')} ${!open ? (day < P27.YEAR_START ? 'Opens Jan 1' : '2027 is over') : done ? 'Checked in today' : 'Check in today'}`, { id: goal.id, cls: `big-check wide ${done && open ? 'primary' : 'secondary'}`, disabled: !open, extra: `aria-pressed="${done}"` })}
-    <div class="stats"><p><strong>${s.current}</strong><span>${unit} streak</span></p><p><strong>${s.longest}</strong><span>longest</span></p><p><strong>${s.consistency === null ? '—' : P27.pctText(s.consistency)}</strong><span>consistency</span></p></div>
-    <p class="muted">${s.weekly ? `${goal.config.perWeek} per week · ${s.weekCount} of ${s.weekNeed} this week` : 'Every day'}</p>
-    <p><span class="label">Definition of done</span><br>${goal.config.definition ? esc(goal.config.definition) : btn('edit', 'Define what counts', { id: goal.id, cls: 'ghost' })}</p>
-    <div class="calendar"><div class="cal-head">${btn('calPrev', icon('left'), { cls: 'icon-btn', aria: 'Previous month', disabled: month === 1 })}<strong>${P27.formatDay(first, { month: 'long', year: 'numeric' })}</strong>${btn('calNext', icon('right'), { cls: 'icon-btn', aria: 'Next month', disabled: month === 12 })}</div>
-      <div class="cal-grid">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((n) => `<span class="cal-name" aria-hidden="true">${n}</span>`).join('')}${cells}</div></div>`;
-}
-
-function primaryControl(goal) {
-  if (goal.type === 'completion') {
-    return `<div class="segmented" role="group" aria-label="Status">${[['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
-      .map(([v, t]) => btn('setStatus', t, { id: goal.id, arg: v, cls: 'segment', extra: `aria-pressed="${goal.status === v}"` })).join('')}</div>`;
-  }
-  if (goal.type === 'habit') return habitControl(goal);
-  if (goal.type === 'milestone') return ui.quick ? milestonesBlock(goal) : ''; // practice check-ins follow
-  const template = P27.templateOf(goal);
-  if (template === 'money') return moneyControl(goal);
-  if (template === 'golf') return golfControl(goal);
-  return goal.type === 'numerical' ? valueControl(goal) : measureControl(goal);
-}
-
 function historyBlock(goal) {
   const template = P27.templateOf(goal);
   const item = (listName, e, text) => {
     const when = template === 'golfers' ? P27.formatDay(e.date, { month: 'short', year: 'numeric' }) : P27.formatDay(e.date);
-    return `<li><span class="history-text">${text}<span class="muted">${when}</span></span>
-    ${btn('editEntry', icon('edit'), { id: goal.id, arg: e.id, cls: 'icon-btn', aria: `Edit entry from ${when}` })}${btn('deleteEntry', icon('x'), { id: goal.id, arg: `${listName}:${e.id}`, cls: 'icon-btn', aria: `Delete entry from ${when}` })}</li>`;
+    const editing = e.id === ui.entryId;
+    return `<li class="${editing ? 'editing' : ''}"><span class="history-text"><span>${text}</span><span class="muted">${when}</span></span>
+    ${btn('editEntry', icon('edit'), { id: goal.id, arg: e.id, cls: 'icon-btn', aria: `Edit entry from ${when}` })}${btn('deleteEntry', icon('x'), { id: goal.id, arg: `${listName}:${e.id}`, cls: 'icon-btn', aria: `Delete entry from ${when}` })}
+    ${editing ? entryForm(goal, listName, goal[listName].find((x) => x.id === e.id)) : ''}</li>`;
   };
   const sorted = (list) => [...list].sort(P27.latestFirst);
   const chart = (title, list, options) => {
@@ -1211,74 +1441,87 @@ function historyBlock(goal) {
     const series = ordered.map((e, i) => ({ x: i, y: e.value, label: template === 'golfers' ? P27.formatDay(e.date, { month: 'short' }) : short(e.date) }));
     return lineChart(title, series, { slots: series.length, xLabels: [[0, series[0].label], [series.length - 1, series[series.length - 1].label]], ...options });
   };
-  let body = '';
-  if (goal.type === 'numerical' && template === 'money') {
-    body = goal.income.length ? `<ul class="history">${sorted(goal.income).map((e) => item('income', e, `<strong>${P27.money(e.amount)}</strong> ${esc(e.source)}`)).join('')}</ul>` : empty('No income entries yet.');
-  } else if (goal.type === 'numerical') {
+  const list = (items) => (items ? `<ul class="history">${items}</ul>` : '');
+  if (goal.type === 'numerical' && template === 'money') return list(sorted(goal.income).map((e) => item('income', e, `<strong>${P27.money(e.amount)}</strong> ${esc(e.source)}`)).join(''));
+  if (goal.type === 'numerical') {
+    if (!goal.log.length) return '';
     const monthly = template === 'golfers';
-    const list = monthly ? goal.log.map((e) => ({ ...e, date: `${e.month || e.date.slice(0, 7)}-01` })) : goal.log;
+    const log = monthly ? goal.log.map((e) => ({ ...e, date: `${e.month || e.date.slice(0, 7)}-01` })) : goal.log;
     const text = (e) => `<strong>${P27.isDollars(goal) ? P27.money(e.value) : P27.num(e.value)}</strong> ${template === 'loan' ? 'remaining ' : ''}${e.students !== undefined ? `coaches, ${P27.num(e.students)} students` : ''}${e.note ? esc(e.note) : ''}`;
-    body = list.length ? `${chart(monthly ? 'Golfers by month' : template === 'loan' ? 'Remaining balance' : 'Progress', list, P27.isDollars(goal) ? { format: barLabel } : {})}<ul class="history">${sorted(list).map((e) => item('log', e, text(e))).join('')}</ul>` : empty('No entries yet.');
-  } else if (goal.type === 'performance' && template === 'golf') {
-    const list = goal.rounds.map((r) => ({ ...r, value: r.score }));
-    body = list.length ? `${list.length < 2 ? '<p class="muted">Log two rounds to see a trend.</p>' : chart('Round scores', list, { target: goal.config.target, format: (v) => P27.num(v, 0) })}<ul class="history">${sorted(goal.rounds).map((e) => item('rounds', e, `<strong>${e.score}</strong> ${esc([e.tournament, e.course].filter(Boolean).join(' · '))}`)).join('')}</ul>` : empty('No rounds yet.');
-  } else if (goal.type === 'performance') {
-    const metrics = template === 'body' ? [['weight', 'Weight', 'lb', goal.config.weight], ['fat', 'Body fat', '%', goal.config.fat]] : [['main', '', goal.config.unit, goal.config]];
-    body = metrics.map(([key, label, unit, rule]) => {
-      const list = goal.measurements.filter((m) => m.metric === key);
-      if (!list.length) return template === 'body' ? '' : empty('No entries yet.');
-      return `${label ? `<h3 class="label">${label}</h3>` : ''}${chart(label || 'History', list, { target: rule.target ?? null })}<ul class="history">${sorted(list).map((e) => item('measurements', e, `<strong>${P27.num(e.value)}</strong> ${esc(unit)}`)).join('')}</ul>`;
-    }).join('') || empty('No entries yet.');
-  } else {
-    const events = profile().activity.filter((a) => a.goalId === goal.id && a.kind !== 'note').sort((a, b) => b.day.localeCompare(a.day) || b.at.localeCompare(a.at)).slice(0, 20);
-    body = events.length ? `<ul class="history">${events.map((a) => `<li><span class="history-text">${esc(a.text)}<span class="muted">${P27.formatDay(a.day)}</span></span></li>`).join('')}</ul>` : empty('No history yet.');
+    return chart(monthly ? 'Golfers by month' : template === 'loan' ? 'Remaining balance' : 'Progress', log, P27.isDollars(goal) ? { format: barLabel } : {}) + list(sorted(log).map((e) => item('log', e, text(e))).join(''));
   }
-  return section('Progress history', body);
+  if (goal.type === 'performance' && template === 'golf') {
+    const scores = goal.rounds.map((r) => ({ ...r, value: r.score }));
+    return chart('Round scores', scores, { target: goal.config.target, format: (v) => P27.num(v, 0) }) + list(sorted(goal.rounds).map((e) => item('rounds', e, `<strong>${e.score}</strong> ${esc([e.tournament, e.course].filter(Boolean).join(' · '))}`)).join(''));
+  }
+  if (goal.type === 'performance') {
+    const metrics = template === 'body' ? [['weight', 'Weight', 'lb', goal.config.weight], ['fat', 'Body fat', '%', goal.config.fat]] : [['main', '', goal.config.unit, goal.config]];
+    return metrics.map(([key, label, unit, rule]) => {
+      const entries = goal.measurements.filter((m) => m.metric === key);
+      if (!entries.length) return '';
+      return `${label ? `<h4 class="label">${label}</h4>` : ''}${chart(label || 'History', entries, { target: rule.target ?? null })}${list(sorted(entries).map((e) => item('measurements', e, `<strong>${P27.num(e.value)}</strong> ${esc(unit)}`)).join(''))}`;
+    }).join('');
+  }
+  const events = profile().activity.filter((a) => a.goalId === goal.id && a.kind !== 'note').sort((a, b) => b.day.localeCompare(a.day) || b.at.localeCompare(a.at)).slice(0, 20);
+  return list(events.map((a) => `<li><span class="history-text">${esc(activityText(a.text))}<span class="muted">${P27.formatDay(a.day)}</span></span></li>`).join(''));
+}
+
+function detailsList(goal) {
+  const template = P27.templateOf(goal);
+  const c = goal.config;
+  let target = '';
+  if (template === 'loan') target = 'Paid off';
+  else if (goal.type === 'numerical' && c.target !== null) target = P27.isDollars(goal) ? P27.money(c.target) : template === 'coaches' ? `${c.target} coaches${c.target2 === null ? '' : `, about ${c.target2} students`}` : `${P27.num(c.target)} ${c.unit}`;
+  else if (goal.type === 'habit') target = c.frequency === 'daily' ? 'Every day' : `${c.perWeek} per week`;
+  else if (goal.type === 'milestone') target = goal.milestones.length ? `All ${goal.milestones.length} steps` : '';
+  else if (template === 'body') target = P27.bodyMetrics(goal).filter((m) => m.rule.target !== null).map((m) => P27.targetText(m.rule, m.unit)).join(' and ');
+  else if (template === 'golf') target = c.target === null ? '' : `Average below ${c.target}`;
+  else if (goal.type === 'performance') { const text = P27.targetText(c, c.unit); target = text === 'Not set' ? '' : text; }
+  const facts = [['Target', target], ['Tracking', TRACKING[goal.type]], ['Start date', goal.startDate && P27.formatDay(goal.startDate)], ['Deadline', goal.deadline && P27.formatDay(goal.deadline)],
+    ['Completed', goal.status === 'completed' && P27.formatDay(goal.completedAt)], ['Category', goal.category], ['Difficulty', cap(goal.difficulty)]].filter(([, v]) => v);
+  return `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${goal.description ? `<p class="description">${esc(goal.description)}</p>` : ''}`;
+}
+
+/* What the goal is worth right now and which percentage is in use. */
+function pointsBlock(goal) {
+  const c = P27.completion(goal);
+  const manual = c.source === 'manual' || c.source === 'agreed' || c.source === 'carried';
+  const byHand = P27.MANUAL_TYPES.includes(goal.type) && goal.status !== 'completed';
+  return `<p class="status-line"><span>Completion <strong>${manual ? `${P27.num(c.pct)}%` : P27.pctText(c.pct)}</strong></span><span><strong>${P27.pts(P27.goalPoints(goal, points()))}</strong> of ${P27.num(points()[goal.difficulty])} pts</span></p>
+    <p class="hint source">${percentSource(c.source, c.date)}${goal.archived ? ' · Archived. No longer counts.' : ''}</p>
+    ${c.note ? `<p class="hint">${esc(c.note)}</p>` : ''}
+    ${goal.type === 'habit' && c.source === 'calculated' ? '<p class="hint">Points count the whole year.</p>' : ''}
+    ${byHand ? `<form data-form="override" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Set % by hand', 'pct', '')}<button class="btn secondary">Set</button></form>` : ''}
+    ${byHand && manual && !warning(goal) ? btn('clearOverride', 'Count my updates', { id: goal.id }) : ''}`;
 }
 
 function detailView(goal) {
-  const template = P27.templateOf(goal);
-  const p = P27.progress(goal, today());
   const done = goal.status === 'completed';
-  const statusText = { not_started: 'Not started', in_progress: 'In progress', completed: 'Completed' }[goal.status];
-  const method = { completion: 'Completion', numerical: 'Numerical', habit: 'Habit', milestone: 'Milestones', performance: 'Performance' }[goal.type];
-  let target = '—';
-  if (template === 'loan') target = 'Paid off';
-  else if (goal.type === 'numerical' && goal.config.target !== null) target = P27.isDollars(goal) ? P27.money(goal.config.target) : template === 'coaches' ? `${goal.config.target} coaches, about ${goal.config.target2 ?? '—'} students` : `${P27.num(goal.config.target)} ${goal.config.unit}`;
-  if (goal.type === 'habit') target = goal.config.frequency === 'daily' ? 'Every day' : `${goal.config.perWeek} per week`;
-  if (goal.type === 'milestone') target = goal.milestones.length ? `All ${goal.milestones.length} steps` : '—';
-  if (goal.type === 'completion') target = 'Done';
-  if (goal.type === 'performance') target = template === 'body' ? P27.bodyMetrics(goal).map((m) => P27.targetText(m.rule, m.unit)).join(' and ') : template === 'golf' ? `Average below ${goal.config.target ?? '—'}` : P27.targetText(goal.config, goal.config.unit);
-  const facts = [['Target', target], ['Tracking', method], ['Start date', goal.startDate ? P27.formatDay(goal.startDate) : 'None'], ['Deadline', goal.deadline ? `${P27.formatDay(goal.deadline)}${!done && goal.deadline < today() ? ' (overdue)' : ''}` : 'None'], ['Completed', done ? P27.formatDay(goal.completedAt) : '—'], ['Current', p.metric]];
-  const control = primaryControl(goal);
-
+  const reached = P27.progress(goal, today()).reached;
+  const late = !done && goal.deadline && goal.deadline < today();
+  const flags = [goal.isPrivate ? `<p class="flag">${icon('lock')} Private</p>` : '', late ? `<p class="flag overdue">Late: due ${short(goal.deadline)}</p>` : '', goal.health ? '<p class="flag">Not medical advice.</p>' : ''].join('');
+  const steps = goal.type === 'milestone' && !goal.milestones.length ? '' : stepsBlock(goal);
+  const body = `${group(done || goal.type !== 'completion' ? 'Update' : 'Status', typeExtras(goal))}
+    ${group('Steps', steps)}
+    ${group('History', historyBlock(goal))}
+    ${group('Notes', `<label class="sr-only" for="notes">Personal notes</label><textarea id="notes" rows="4" maxlength="20000" data-change="notes" data-id="${esc(goal.id)}" data-original="${esc(goal.notes)}" placeholder="Personal notes">${esc(goal.notes)}</textarea><p class="hint" id="notes-status" role="status"></p>`)}
+    ${group('Details', detailsList(goal))}
+    ${group('Points', pointsBlock(goal))}
+    <div class="buttons actions">${btn('pin', `${icon('pin')} ${goal.pinned ? 'Unpin' : 'Pin'}`, { id: goal.id, extra: `aria-pressed="${goal.pinned}"` })}${btn('edit', `${icon('edit')} Edit goal`, { id: goal.id })}${goal.archived ? '' : btn('archive', `${icon('archive')} Archive`, { id: goal.id })}</div>`;
   return `<header class="sheet-head">
-      <div class="sheet-tags">${difficultyTag(goal.difficulty)}<span class="muted">${esc(goal.category)}</span>${goal.isPrivate ? `<span role="img" aria-label="Private in comparison">${icon('lock')}</span>` : ''}</div>
-      <div class="sheet-tools">
-        ${btn('pin', icon('pin'), { id: goal.id, cls: 'icon-btn', aria: goal.pinned ? 'Unpin from dashboard' : 'Pin to dashboard', extra: `aria-pressed="${goal.pinned}"` })}
-        ${btn('edit', icon('edit'), { id: goal.id, cls: 'icon-btn', aria: 'Edit goal' })}
-        <details class="menu"><summary class="btn icon-btn" aria-label="More actions" title="More actions">${icon('dots')}</summary><div class="menu-list">${btn('archive', `${icon('archive')} Archive`, { id: goal.id, cls: 'ghost' })}</div></details>
-        ${btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' })}
-      </div>
+      <div class="sheet-tools">${btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div>
       <h2 id="sheet-title" tabindex="-1">${esc(goal.title)}</h2>
+      ${flags}
     </header>
     <div class="sheet-body">
-      ${p.reached && !done ? `<div class="banner-ok"><span>Target reached.</span>${btn('complete', 'Mark complete', { id: goal.id, cls: 'primary' })}</div>` : ''}
-      <div class="status-line"><span>${done ? icon('check') : ''} ${statusText}</span><strong>${esc(p.metric === statusText ? '' : p.metric)}</strong></div>
-      ${bar(p.pct)}
-      ${scoreBlock(goal)}
-      ${goal.health ? '<p class="hint">For your records only. Not medical advice.</p>' : ''}
-      ${control ? `<div class="primary-control">${control}</div>` : ''}
-      ${overrideBlock(goal)}
-      <dl class="facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>
-      ${goal.description ? `<p class="description">${esc(goal.description)}</p>` : ''}
-      ${milestonesBlock(goal)}
-      ${practiceBlock(goal)}
-      ${historyBlock(goal)}
-      ${section('Notes', `<label class="sr-only" for="notes">Personal notes</label><textarea id="notes" rows="4" maxlength="20000" data-change="notes" data-id="${esc(goal.id)}" data-original="${esc(goal.notes)}" placeholder="Personal notes">${esc(goal.notes)}</textarea><p class="hint" id="notes-status" role="status">Saves when you leave the box.</p>`)}
+      ${updateArea(goal)}
+      ${more('goal', body)}
     </div>
-    <footer class="sheet-foot">${done ? btn('reopen', 'Reopen goal', { id: goal.id, cls: 'secondary wide' }) : btn('complete', 'Mark complete', { id: goal.id, cls: 'primary wide' })}</footer>`;
+    <footer class="sheet-foot">${done ? `<span class="done-on">${icon('check')} Done ${short(goal.completedAt)}</span>${btn('reopen', 'Reopen', { id: goal.id })}`
+    : `${reached ? '<p class="note-ok">Target reached.</p>' : ''}${btn('complete', 'Mark complete', { id: goal.id, cls: `${reached ? 'primary' : 'secondary'} wide` })}`}</footer>`;
 }
+
+const TRACKING = { completion: 'Done or not', numerical: 'Counting', habit: 'Habit', milestone: 'Steps', performance: 'Measuring' };
 
 function editView(goal) {
   const isNew = !goal;
@@ -1287,31 +1530,38 @@ function editView(goal) {
   const show = (when, body) => `<div data-show="${when}">${body}</div>`;
   const categories = [...new Set(profile().goals.map((x) => x.category).filter(Boolean))].sort();
   const check = (label, name, on) => `<label class="checkbox"><input type="checkbox" name="${name}"${on ? ' checked' : ''}> ${label}</label>`;
-  const metricFields = (key, label) => `<fieldset><legend>${label}</legend><div class="trio">${numberField('Target', `${key}Target`, c[key].target)}${numberField('Tolerance ±', `${key}Tolerance`, c[key].tolerance)}${numberField('Starting value', `${key}Baseline`, c[key].baseline)}</div></fieldset>`;
+  const target = (key, label) => numberField(`${label} target`, `${key}Target`, c[key].target);
+  const rest = (key, label) => `<fieldset><legend>${label}</legend><div class="duo">${numberField('Tolerance ±', `${key}Tolerance`, c[key].tolerance)}${numberField('Starting value', `${key}Baseline`, c[key].baseline)}</div></fieldset>`;
+  const extra = `${field('Description', 'description', g.description, { type: 'textarea', maxlength: 4000 })}
+      ${field('Category', 'category', g.category, { maxlength: 40, list: 'categories', autocomplete: 'off' })}
+      <datalist id="categories">${categories.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
+      ${show('plain:numerical', field('Unit', 'unit', g.type === 'numerical' ? c.unit : '', { maxlength: 30 }))}
+      ${show('tpl:books tpl:coaches', numberField(g.template === 'coaches' ? 'Student target (approximate)' : 'Stretch target', 'target2', c.target2))}
+      ${show('habit tpl:practice', field('What counts', 'definition', c.definition, { type: 'textarea', maxlength: 1000 }))}
+      ${show('tpl:golf', numberField('Starting average', 'golfBaseline', c.baseline))}
+      ${show('tpl:body', rest('weight', 'Weight (lb)') + rest('fat', 'Body fat (%)'))}
+      ${show('tpl:none-performance', `${field('Unit', 'perfUnit', g.type === 'performance' ? c.unit : '', { maxlength: 30 })}
+        ${numberField('Tolerance ± (exact)', 'tolerance', c.tolerance)}
+        ${numberField('Starting value', 'baseline', c.baseline)}`)}
+      <div class="duo">${field('Start date', 'startDate', g.startDate, { type: 'date' })}${field('Deadline', 'deadline', g.deadline, { type: 'date' })}</div>
+      ${g.status === 'completed' ? field('Completion date', 'completedAt', g.completedAt, { type: 'date', max: today() }) : ''}
+      ${check('Health goal', 'health', g.health)}`;
   return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">${isNew ? 'New goal' : 'Edit goal'}</h2><div class="sheet-tools">${btn('cancelEdit', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div></header>
     <form data-form="edit" data-id="${isNew ? '' : esc(g.id)}" data-template="${esc(g.template)}" data-updated="${esc(g.updatedAt || '')}" class="sheet-form" novalidate>
     <div class="sheet-body">
-      ${field('Title', 'title', g.title, { maxlength: 200, required: true })}
-      ${field('Description', 'description', g.description, { type: 'textarea', maxlength: 4000 })}
-      <div class="duo">${selectField('Difficulty', 'difficulty', g.difficulty, P27.DIFFICULTIES.map((d) => [d, cap(d)]))}${field('Category', 'category', g.category, { maxlength: 40, list: 'categories', autocomplete: 'off' })}</div>
-      <datalist id="categories">${categories.map((x) => `<option value="${esc(x)}">`).join('')}</datalist>
-      ${selectField('Tracking method', 'type', g.type, [['completion', 'Completion'], ['numerical', 'Numerical'], ['habit', 'Habit'], ['milestone', 'Milestones'], ['performance', 'Performance']], { 'data-change': 'editType' })}
-      ${isNew ? '' : '<p class="hint">Changing the tracking method keeps your earlier history.</p>'}
+      ${field('Goal name', 'title', g.title, { maxlength: 200, required: true })}
+      ${selectField('Difficulty', 'difficulty', g.difficulty, P27.DIFFICULTIES.map((d) => [d, cap(d)]))}
+      ${selectField('Track it by', 'type', g.type, Object.entries(TRACKING), { 'data-change': 'editType' })}
+      ${isNew ? '' : '<p class="hint">Your history is kept.</p>'}
       ${show('tpl:loan', numberField('Starting balance', 'loanStart', c.baseline))}
-      ${show('plain:numerical', `<div class="duo">${numberField(g.template === 'books' ? 'Minimum target' : 'Target', 'target', g.type === 'numerical' ? c.target : null)}${field('Unit', 'unit', g.type === 'numerical' ? c.unit : '', { maxlength: 30 })}</div>`)}
-      ${show('tpl:books tpl:coaches', numberField(g.template === 'coaches' ? 'Student target (approximate)' : 'Stretch target', 'target2', c.target2))}
-      ${show('habit tpl:practice', `<div class="duo">${selectField('Frequency', 'frequency', c.frequency, [['daily', 'Daily'], ['weekly', 'Weekly']])}${numberField('Times per week (weekly)', 'perWeek', c.perWeek, { inputmode: 'numeric' })}</div>
-        ${field('Definition of done', 'definition', c.definition, { type: 'textarea', maxlength: 1000, placeholder: 'What counts as a successful check-in?' })}`)}
-      ${show('tpl:golf', `<div class="duo">${numberField('Average must be below', 'golfTarget', c.target)}${numberField('Starting average', 'golfBaseline', c.baseline)}</div>`)}
-      ${show('tpl:body', metricFields('weight', 'Weight (lb)') + metricFields('fat', 'Body fat (%)'))}
-      ${show('tpl:none-performance', `<div class="duo">${selectField('Direction', 'direction', c.direction, [['higher', 'Higher is better'], ['lower', 'Lower is better'], ['atmost', 'At most'], ['exact', 'Exact value'], ['range', 'Target range']])}${field('Unit', 'perfUnit', g.type === 'performance' ? c.unit : '', { maxlength: 30 })}</div>
-        <div class="duo">${numberField('Target', 'perfTarget', g.type === 'performance' ? c.target : null)}${numberField('Tolerance ± (exact)', 'tolerance', c.tolerance)}</div>
-        <div class="duo">${numberField('Range minimum', 'min', c.min)}${numberField('Range maximum', 'max', c.max)}</div>
-        ${numberField('Starting value', 'baseline', c.baseline)}`)}
-      <div class="duo">${field('Start date', 'startDate', g.startDate, { type: 'date' })}${field('Deadline (optional)', 'deadline', g.deadline, { type: 'date' })}</div>
-      ${g.status === 'completed' ? field('Completion date', 'completedAt', g.completedAt, { type: 'date', max: today() }) : ''}
-      ${check('Private in comparison', 'isPrivate', g.isPrivate)}
-      ${check('Health goal (shows a "not medical advice" note)', 'health', g.health)}
+      ${show('plain:numerical', numberField(g.template === 'books' ? 'Minimum target' : 'Target', 'target', g.type === 'numerical' ? c.target : null))}
+      ${show('habit tpl:practice', `<div class="duo">${selectField('How often', 'frequency', c.frequency, [['daily', 'Daily'], ['weekly', 'Weekly']], { 'data-change': 'editType' })}<div data-weekly>${numberField('Times per week', 'perWeek', c.perWeek, { inputmode: 'numeric' })}</div></div>`)}
+      ${show('tpl:golf', numberField('Average must be below', 'golfTarget', c.target))}
+      ${show('tpl:body', `<div class="duo">${target('weight', 'Weight (lb)')}${target('fat', 'Body fat (%)')}</div>`)}
+      ${show('tpl:none-performance', `<div class="duo">${selectField('Direction', 'direction', c.direction, [['higher', 'Higher is better'], ['lower', 'Lower is better'], ['atmost', 'At most'], ['exact', 'Exact value'], ['range', 'Target range']], { 'data-change': 'editType' })}<div data-range="no">${numberField('Target', 'perfTarget', g.type === 'performance' ? c.target : null)}</div></div>
+        <div class="duo" data-range="yes">${numberField('Range minimum', 'min', c.min)}${numberField('Range maximum', 'max', c.max)}</div>`)}
+      ${check(`Hide this goal's name from ${esc(otherName())}`, 'isPrivate', g.isPrivate)}
+      ${more('edit', extra)}
     </div>
     <footer class="sheet-foot">${btn('cancelEdit', 'Cancel', { cls: 'ghost' })}<button class="btn primary">${isNew ? 'Add goal' : 'Save'}</button></footer></form>`;
 }
@@ -1326,65 +1576,79 @@ function syncEditFields() {
       : when === 'plain:numerical' ? type === 'numerical' && template !== 'loan'
       : when.startsWith('tpl:') ? template === when.slice(4) : when === type));
   });
+  $('[data-weekly]', form).hidden = form.elements.frequency.value !== 'weekly';
+  const range = form.elements.direction.value === 'range';
+  form.querySelectorAll('[data-range]').forEach((el) => { el.hidden = (el.dataset.range === 'yes') !== range; });
 }
 
+/* One list: pinned, then recently updated, then the rest. The order holds while the sheet is open. */
 function quickList() {
   const search = (ui.quick.search || '').trim().toLowerCase();
   const all = activeGoals().filter((g) => g.status !== 'completed');
-  const match = all.filter((g) => !search || g.title.toLowerCase().includes(search));
-  const row = (g) => `<li class="row">${btn('quickPick', `<span class="dot ${g.difficulty}" aria-hidden="true"></span><span class="row-text"><span class="row-title">${esc(g.title)}</span></span><span class="row-metric">${esc(P27.progress(g, today()).metric)}</span>`, { id: g.id, cls: 'row-main' })}</li>`;
-  const group = (title, goals) => (goals.length ? section(title, `<ul class="rows">${goals.map(row).join('')}</ul>`) : '');
+  if (!ui.quick.order) {
+    const pinned = all.filter((g) => g.pinned);
+    const recent = all.filter((g) => g.updatedAt && !g.pinned).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
+    ui.quick.order = [...new Set([...pinned, ...recent, ...all].map((g) => g.id))];
+  }
+  const match = ui.quick.order.map((id) => all.find((g) => g.id === id)).filter((g) => g && (!search || g.title.toLowerCase().includes(search)));
   if (!match.length) return empty(all.length ? 'No goals match.' : 'No open goals to update.');
-  if (search) return group('Results', match);
-  const pinned = match.filter((g) => g.pinned);
-  const recent = match.filter((g) => g.updatedAt && !g.pinned).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 4);
-  return group('Pinned', pinned) + group('Recent', recent) + group('All active', match);
+  const row = (g) => `<li class="row">${btn('quickPick', `<span class="row-text"><span class="row-title">${esc(g.title)}</span></span><span class="row-metric">${esc(shortValue(g))}</span>`, { id: g.id, cls: 'row-main' })}${P27.hasCheckins(g) ? checkButton(g) : g.type === 'numerical' && !P27.isDollars(g) ? plusButton(g) : ''}</li>`;
+  return `<ul class="rows">${match.map(row).join('')}</ul>`;
 }
 
 function quickView() {
   const goal = ui.quick.goalId && findGoal(ui.quick.goalId);
   const close = btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' });
   if (goal) {
-    return `<header class="sheet-head"><div class="sheet-tags">${btn('quickBack', `${icon('left')} Back`, { cls: 'ghost' })}</div><div class="sheet-tools">${close}</div><h2 id="sheet-title" tabindex="-1">${esc(goal.title)}</h2></header>
-      <div class="sheet-body">${overrideNote(goal) ? overrideNote(goal) + btn('clearOverride', 'Use calculated percentage', { id: goal.id, cls: 'ghost' }) : ''}${primaryControl(goal)}${practiceBlock(goal)}${goal.health ? '<p class="hint">For your records only. Not medical advice.</p>' : ''}</div>
+    const done = goal.status === 'completed';
+    return `<header class="sheet-head"><div class="sheet-tags">${btn('quickBack', `${icon('left')} Back`, { cls: 'ghost' })}</div><div class="sheet-tools">${close}</div><h2 id="sheet-title" tabindex="-1">${esc(goal.title)}</h2>${goal.health ? '<p class="flag">Not medical advice.</p>' : ''}</header>
+      <div class="sheet-body">${updateArea(goal)}${done ? `<p>${icon('check')} Done ${short(goal.completedAt)}</p>` : ''}</div>
       <footer class="sheet-foot"><a class="btn secondary wide" href="#/goal/${esc(goal.id)}">Open goal</a></footer>`;
   }
-  return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">Quick update</h2><div class="sheet-tools">${close}</div></header>
+  return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">Update a goal</h2><div class="sheet-tools">${close}</div></header>
     <div class="sheet-body"><label class="sr-only" for="quick-search">Search goals</label><input id="quick-search" type="search" placeholder="Search goals" value="${esc(ui.quick.search || '')}" autocomplete="off"><div id="quick-list">${quickList()}</div></div>`;
 }
 
 /* ---------- Rendering ---------- */
 
-/* The two group review forms share field names, so the profile is part of the selector. */
-const formKey = (form) => `form[data-form="${form.dataset.form}"]${form.dataset.profile ? `[data-profile="${form.dataset.profile}"]` : ''}`;
+/* Forms that share a name (two reviewers, a main and a More form) are told apart by profile or slot. */
+const formKey = (form) => `form[data-form="${form.dataset.form}"]${form.dataset.profile ? `[data-profile="${form.dataset.profile}"]` : ''}${form.dataset.slot ? `[data-slot="${form.dataset.slot}"]` : ':not([data-slot])'}`;
 
 /* A selector that finds the same control again after a re-render. */
 function focusKey(el) {
   if (!el || el === document.body) return null;
   if (el.id && !el.id.startsWith('f-')) return `#${CSS.escape(el.id)}`;
-  if (el.dataset?.act) return ['act', 'id', 'arg'].filter((k) => el.dataset[k] !== undefined).map((k) => `[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('');
+  if (el.dataset?.act) return ['act', 'id', 'arg', 'slot', 'title'].filter((k) => el.dataset[k] !== undefined).map((k) => `[data-${k}="${CSS.escape(el.dataset[k])}"]`).join('');
   if (el.name && el.form?.dataset.form) return `${formKey(el.form)} [name="${el.name}"]`;
   return null;
 }
 let opener = null;
 let sheetKey = null;
-let sheetDraftKey = null;
 let viewKey = null;
 let submitted = null; // the form being submitted, whose fields should come back fresh
 
-/* Remember typed-but-unsaved text, and return a function that puts it back after a re-render. */
+/* Remember typed or chosen but unsaved values, and return a function that puts them back after a re-render.
+   Controls with data-change are drawn from the app's own state, so they are left alone. */
 function keepDrafts(root) {
-  const fields = [...root.querySelectorAll('textarea, input[type="text"], input[type="email"], input[type="password"], input[type="date"], input[type="month"], form[data-profile] select')]
-    .filter((el) => el.value !== el.defaultValue && el.form !== (submitted || undefined))
+  const ticks = (el) => el.type === 'checkbox' || el.type === 'radio';
+  const changed = (el) => {
+    if (ticks(el)) return el.checked !== el.defaultChecked;
+    if (el.tagName !== 'SELECT') return el.value !== el.defaultValue;
+    return el.value !== ([...el.options].find((o) => o.defaultSelected) ?? el.options[0])?.value;
+  };
+  const fields = [...root.querySelectorAll('textarea, select:not([data-change]), input:not([type="file"]):not([type="hidden"]):not([type="search"])')]
+    .filter((el) => changed(el) && el.form !== (submitted || undefined))
     .map((el) => {
-      const key = el.form?.dataset.form ? `${formKey(el.form)} [name="${el.name}"]`
-        : el.id && !el.id.startsWith('f-') ? `#${CSS.escape(el.id)}` : `[name="${el.name}"]`;
-      return { key, value: el.value, original: el.dataset.original };
+      const name = `[name="${el.name}"]${el.type === 'radio' ? `[value="${CSS.escape(el.value)}"]` : ''}`;
+      const key = el.form?.dataset.form ? `${formKey(el.form)} ${name}`
+        : el.id && !el.id.startsWith('f-') ? `#${CSS.escape(el.id)}` : name;
+      return { key, value: el.value, checked: el.checked, original: el.dataset.original };
     });
-  return () => fields.forEach(({ key, value, original }) => {
+  return () => fields.forEach(({ key, value, checked, original }) => {
     const el = $(key, root);
     if (!el) return;
-    el.value = value;
+    if (ticks(el)) el.checked = checked;
+    else if (el.tagName !== 'SELECT' || [...el.options].some((o) => o.value === value)) el.value = value;
     if (original !== undefined) el.dataset.original = original; // so an edit from another tab is still detected
   });
 }
@@ -1394,7 +1658,7 @@ function render() {
   const key = focusKey(document.activeElement);
   const inSheet = sheet.contains(document.activeElement);
   const screen = { overview: renderOverview, goals: renderGoals, activity: renderActivity, settings: renderSettings, compete: renderCompete }[ui.page];
-  const screenKey = [ui.page, ui.tab, ui.reviewMonth, state.activeProfileId, Sync.person(), Sync.on && Sync.meta().mode].join('|');
+  const screenKey = [ui.page, state.activeProfileId, Sync.person(), Sync.on && Sync.meta().mode].join('|');
   const restore = screenKey === viewKey ? keepDrafts(view) : null;
   view.innerHTML = screen();
   restore?.();
@@ -1432,18 +1696,16 @@ function renderSheet() {
       if (toastBox.parentElement === sheet) document.body.append(toastBox);
       sheet.innerHTML = '';
     }
-    sheetKey = sheetDraftKey = null;
+    sheetKey = null;
     return;
   }
   const same = key === sheetKey;
   if (same && key.startsWith('edit:')) return; // never wipe a form someone is typing in
   const scroll = same ? $('.sheet-body', sheet)?.scrollTop : 0;
   const keep = toastBox.parentElement === sheet;
-  const draftKey = `${key}|${ui.entryId || ''}`;
-  const restore = draftKey === sheetDraftKey ? keepDrafts(sheet) : null;
+  const restore = same ? keepDrafts(sheet) : null;
   sheet.innerHTML = html;
   restore?.();
-  sheetDraftKey = draftKey;
   if (keep) sheet.append(toastBox);
   sheetKey = key;
   syncEditFields();
@@ -1632,11 +1894,20 @@ function lockProfile() {
   const who = Sync.person();
   if (!who || !state || state.activeProfileId === who) return;
   if (!commit((s) => { s.activeProfileId = who; })) return;
-  Object.assign(ui, { search: '', status: 'all', difficulty: 'all', category: 'all', reorder: false, showAllToday: false, reviewMonth: null });
+  resetViews();
+}
+
+/* Filters and view state belong to one person. */
+function resetViews() {
+  Object.assign(ui, { search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showAllToday: false, reviewMonth: null });
 }
 
 function refreshStatus() {
-  document.querySelectorAll('[data-sync]').forEach((el) => { el.textContent = Sync.status(); });
+  const status = Sync.status();
+  document.querySelectorAll('[data-sync]').forEach((el) => {
+    el.textContent = status;
+    if (el.hasAttribute('data-sync-line')) el.hidden = syncFine(status);
+  });
 }
 
 /* Sync brought something new. Never redraw under someone's fingers. */
@@ -1668,7 +1939,7 @@ function switchProfile(profileId) {
   if (Sync.person() && profileId !== Sync.person()) return;
   if (profileId !== state.activeProfileId) {
     if (!commit((s) => { s.activeProfileId = profileId; })) return;
-    Object.assign(ui, { search: '', status: 'all', difficulty: 'all', category: 'all', reorder: false, showAllToday: false, reviewMonth: null });
+    resetViews();
     toast(`Viewing ${profile().name}`);
   }
   document.querySelectorAll('details.menu[open]').forEach((d) => d.removeAttribute('open'));
@@ -1677,10 +1948,19 @@ function switchProfile(profileId) {
 
 const ACTIONS = {
   quick: () => { ui.quick = { goalId: null }; render(); if (!matchMedia('(pointer: coarse)').matches) $('#quick-search')?.focus(); },
-  quickPick: (el) => { ui.quick.goalId = el.dataset.id; ui.calMonth = null; ui.entryId = null; render(); },
+  quickPick: (el) => { ui.quick.goalId = el.dataset.id; ui.more.starts = false; ui.calMonth = null; ui.entryId = null; render(); },
   quickBack: () => { ui.quick.goalId = null; ui.entryId = null; render(); },
   close: closeSheet,
   cancelEdit,
+  // Opens Edit goal (net worth: the goal's More) on the row's box. Routed here, inside the tap, so iPhone shows the keyboard.
+  setupField: (el, event) => {
+    event.preventDefault();
+    const name = el.dataset.arg;
+    ui.pendingEdit = name !== 'netStart';
+    ui.focus = `form[data-form="${ui.pendingEdit ? 'edit' : 'networth'}"] [name="${name}"]`;
+    history.pushState(null, '', el.getAttribute('href'));
+    route();
+  },
   profile: (el) => switchProfile(el.dataset.arg),
   clearOverride: (el) => setOverride(profile(), el.dataset.id, null, false),
   setup: (el) => { switchProfile(el.dataset.arg); location.hash = '#/goals'; },
@@ -1691,7 +1971,7 @@ const ACTIONS = {
   step: (el) => {
     const goal = findGoal(el.dataset.id);
     const value = Math.max(0, (P27.currentEntry(goal)?.value || 0) + Number(el.dataset.arg));
-    const title = P27.templateOf(goal) === 'books' && Number(el.dataset.arg) > 0 ? $('[name="bookTitle"]', sheet) : null;
+    const title = el.dataset.title ? $('[name="bookTitle"]', sheet) : null; // only More's "+1 book" takes the title
     const note = title?.value.trim();
     if (title) title.value = '';
     logValue(goal.id, value, { note: note || undefined });
@@ -1700,12 +1980,17 @@ const ACTIONS = {
   complete: (el) => setStatus(el.dataset.id, 'completed'),
   reopen: (el) => setStatus(el.dataset.id, 'in_progress'),
   pin: (el) => { const pinned = !findGoal(el.dataset.id).pinned; change(el.dataset.id, (g) => { g.pinned = pinned; }, pinned ? 'Pinned' : 'Unpinned'); },
-  edit: async (el) => {
+  edit: (el) => {
     ui.dirty = false;
     ui.editing = true;
+    ui.more.edit = false;
+    ui.focus = el.dataset.arg ? `form[data-form="edit"] [name="${el.dataset.arg}"]` : null;
     if (ui.quick) { ui.quick = null; ui.goalId = null; location.hash = `#/goal/${el.dataset.id}`; ui.pendingEdit = true; return; }
     render();
+    showFocus();
   },
+  clearTotal: (el) => saveTotal(findGoal(el.dataset.id), null),
+  reviewPoints: () => { ui.pendingMore = 'advanced'; ui.focus = '#proposal'; location.hash = '#/settings'; },
   archive: (el) => {
     change(el.dataset.id, (g) => { g.archived = true; }, 'Archived. It no longer counts toward goals or points.');
     closeSheet();
@@ -1735,23 +2020,30 @@ const ACTIONS = {
   deleteStep: (el) => changeStep(el.dataset.id, el.dataset.arg, (steps, i, goal, owner) => { forget(owner, goal.id, steps[i].id); steps.splice(i, 1); }, 'Step deleted'),
   stepUp: (el) => moveStep(el, -1),
   stepDown: (el) => moveStep(el, 1),
-  editEntry: (el) => { ui.entryId = el.dataset.arg; render(); $('.primary-control input, .primary-control select', sheet)?.focus(); },
+  editEntry: (el) => { ui.entryId = el.dataset.arg; ui.focus = 'form[data-entry] input, form[data-entry] select'; render(); showFocus(); },
   cancelEntry: () => { ui.entryId = null; render(); },
   deleteEntry: (el) => { const [list, entryId] = el.dataset.arg.split(':'); ui.entryId = null; removeEntry(el.dataset.id, list, entryId); },
-  status: (el) => { ui.status = el.dataset.arg; ui.reorder = false; render(); },
+  show: (el) => { ui.show = el.dataset.arg; render(); },
+  goalsMore: () => { ui.more.goals = !ui.more.goals; render(); },
   clearSearch: () => { ui.search = ''; render(); $('#search').focus(); },
   clearFilters: () => { Object.assign(ui, { search: '', status: 'all', difficulty: 'all', category: 'all' }); render(); },
   goalsView: (el) => { commit((s) => { s.settings.goalsView = el.dataset.arg; }); render(); },
-  reorder: () => { ui.reorder = !ui.reorder; render(); },
+  reorder: () => {
+    if (ui.reorder) ui.reorder = false;
+    else { // every goal, in its stored order
+      Object.assign(ui, { reorder: true, show: 'all', search: '', status: 'all', difficulty: 'all', category: 'all' });
+      ui.more.goals = false;
+    }
+    render();
+  },
   moveUp: (el) => moveGoal(el.dataset.id, -1),
   moveDown: (el) => moveGoal(el.dataset.id, 1),
   toggleArchived: () => { ui.showArchived = !ui.showArchived; render(); },
   showAllToday: () => { ui.showAllToday = !ui.showAllToday; render(); },
-  tab: (el) => { ui.tab = el.dataset.arg; render(); },
-  timeline: (el) => { ui.timeline = el.dataset.arg; ui.limit = 30; render(); },
+  timeline: (el) => { ui.timeline = el.dataset.arg; ui.limit = 10; render(); },
   more: () => { ui.limit += 30; render(); },
   deleteNote: (el) => change(null, (_, owner) => { owner.activity = owner.activity.filter((a) => a.id !== el.dataset.id); }, 'Note deleted'),
-  openReview: (el) => { ui.reviewMonth = el.dataset.arg; render(); window.scrollTo(0, 0); },
+  openReview: (el) => { ui.reviewMonth = el.dataset.arg; render(); $('form[data-form="review"]', view).scrollIntoView(); },
   resetPoints: (el) => {
     const form = el.closest('form');
     if (!form.elements.agree.checked) return fieldError(form, 'agree', 'Tick this box first. Point values need both of you.');
@@ -1794,9 +2086,9 @@ const ACTIONS = {
 };
 
 const CHANGES = {
+  status: (el) => { ui.status = el.value; ui.reorder = false; render(); },
   difficulty: (el) => { ui.difficulty = el.value; ui.reorder = false; render(); },
   category: (el) => { ui.category = el.value; ui.reorder = false; render(); },
-  goalsView: (el) => { commit((s) => { s.settings.goalsView = el.value; }); render(); },
   reviewMonth: (el) => { ui.reviewMonth = el.value; render(); },
   importFile,
   editType: syncEditFields,
@@ -1826,49 +2118,59 @@ const CHANGES = {
   },
 };
 
+const isBlank = (form, name) => !form.elements[name] || form.elements[name].value.replace(/[$,\s]/g, '') === '';
+
+/* Only the start typed beside an entry box: save it on its own. */
+function saveStartOnly(form, goal) {
+  const start = readNumber(form, 'start');
+  if (start === undefined) return false;
+  change(goal.id, (g, owner) => setStart(owner, g, start), 'Starting value saved');
+}
+
 /* Forms return false when a field is invalid. */
 const FORMS = {
   value: (form, goal) => {
+    if (isBlank(form, 'value') && !isBlank(form, 'start')) return saveStartOnly(form, goal);
     const value = readNumber(form, 'value', { required: true });
     if (value === undefined) return false;
     const template = P27.templateOf(goal);
-    const options = { entryId: ui.entryId || undefined };
-    const editing = goal.log.find((e) => e.id === ui.entryId);
-    if (template === 'coaches') {
+    const options = { entryId: form.dataset.entry };
+    const editing = goal.log.find((e) => e.id === form.dataset.entry);
+    if (form.elements.students) {
       const students = readNumber(form, 'students', { whole: true });
       if (students === undefined) return false;
       options.students = students ?? P27.currentEntry(goal)?.students ?? 0;
     }
-    if (form.elements.month) {
-      const month = form.elements.month.value;
-      if (!P27.isMonth(month) || month > today().slice(0, 7)) return fieldError(form, 'month', 'Choose this month or an earlier one.');
-      options.month = month;
+    if (form.elements.start) {
+      options.start = readNumber(form, 'start');
+      if (options.start === undefined) return false;
     }
     if (form.elements.date) {
       options.date = readDay(form, 'date');
       if (!options.date) return false;
-    } else if (editing) options.date = editing.date;
+    } else options.date = editing ? editing.date : entryDay();
+    if (form.elements.month) {
+      const month = form.elements.month.value;
+      if (!P27.isMonth(month) || month > today().slice(0, 7)) return fieldError(form, 'month', 'Choose this month or an earlier one.');
+      options.month = month;
+    } else if (template === 'golfers') options.month = options.date.slice(0, 7);
     ui.entryId = null;
     logValue(goal.id, value, options);
   },
   earnings: (form, goal) => {
-    const total = readNumber(form, 'total');
+    const total = readNumber(form, 'total', { required: true });
     if (total === undefined) return false;
-    change(goal.id, (g, owner) => {
-      setEarnings(g, total);
-      started(g);
-      record(owner, g, 'progress', total === null ? 'Earnings total cleared' : `Earnings total ${P27.money(total)}`, `earn:${today()}`);
-    }, 'Earnings saved');
+    saveTotal(goal, total);
   },
   income: (form, goal) => {
     const amount = readNumber(form, 'amount', { required: true });
     if (amount === undefined) return false;
-    const date = readDay(form, 'date', P27.YEAR_START, [today(), P27.YEAR_END].sort()[0]);
+    const date = form.elements.date ? readDay(form, 'date', P27.YEAR_START, entryDay()) : entryDay();
     if (!date) return false;
-    const entry = { id: ui.entryId || P27.newId('i'), date, at: now(), amount, source: form.elements.source.value.trim() };
+    const entry = { id: form.dataset.entry || P27.newId('i'), date, at: now(), amount, source: form.elements.source?.value.trim() ?? '' };
     const save = () => {
       ui.entryId = null;
-      change(goal.id, (g, owner) => {
+      return change(goal.id, (g, owner) => {
         g.income = g.income.filter((e) => e.id !== entry.id).concat(entry);
         if (g.money.manual !== null) setEarnings(g, null);
         started(g);
@@ -1877,7 +2179,11 @@ const FORMS = {
     };
     if (!goal.income.length && goal.money.manual > 0) {
       ask({ title: 'Switch to income entries?', body: `Your total of ${P27.money(goal.money.manual)} will be replaced by the sum of your entries.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Use entries', value: 'ok', cls: 'primary' }] })
-        .then((answer) => { if (answer === 'ok') { save(); if (ui.quick) closeSheet(); } });
+        .then((answer) => {
+          if (answer !== 'ok' || !save()) return;
+          $(formKey(form), sheet)?.reset(); // the redraw kept the typed amount, which invites a second entry
+          if (ui.quick) closeSheet();
+        });
       return false;
     }
     save();
@@ -1917,39 +2223,61 @@ const FORMS = {
     }, 'Net worth saved');
   },
   round: (form, goal) => {
+    if (isBlank(form, 'score') && !isBlank(form, 'start')) return saveStartOnly(form, goal);
     const score = readNumber(form, 'score', { required: true, min: 30, max: 200, whole: true });
     if (score === undefined) return false;
-    const date = readDay(form, 'date', P27.YEAR_START, [today(), P27.YEAR_END].sort()[0]);
+    const date = form.elements.date ? readDay(form, 'date', P27.YEAR_START, entryDay()) : entryDay();
     if (!date) return false;
-    const entry = { id: ui.entryId || P27.newId('r'), date, at: now(), score, tournament: form.elements.tournament.value.trim(), course: form.elements.course.value.trim() };
+    const start = form.elements.start ? readNumber(form, 'start') : null;
+    if (start === undefined) return false;
+    const entry = { id: form.dataset.entry || P27.newId('r'), date, at: now(), score, tournament: form.elements.tournament?.value.trim() ?? '', course: form.elements.course?.value.trim() ?? '' };
     ui.entryId = null;
     change(goal.id, (g, owner) => {
+      setStart(owner, g, start);
       g.rounds = g.rounds.filter((e) => e.id !== entry.id).concat(entry);
       started(g);
       record(owner, g, 'progress', `Round ${score}${entry.tournament ? ` · ${entry.tournament}` : ''}`, entry.id, date);
     }, 'Round saved');
   },
   measure: (form, goal) => {
+    if (isBlank(form, 'value') && !isBlank(form, 'start')) return saveStartOnly(form, goal);
     const value = readNumber(form, 'value', { required: true });
     if (value === undefined) return false;
-    const date = readDay(form, 'date');
+    const date = form.elements.date ? readDay(form, 'date') : entryDay();
     if (!date) return false;
-    const metric = form.elements.metric?.value || 'main';
-    const entry = { id: ui.entryId || P27.newId('m'), date, at: now(), value, metric };
-    const unit = metric === 'weight' ? ' lb' : metric === 'fat' ? '% body fat' : goal.config.unit === '%' ? '%' : goal.config.unit ? ` ${goal.config.unit}` : '';
+    const start = form.elements.start ? readNumber(form, 'start') : null;
+    if (start === undefined) return false;
+    const entry = { id: form.dataset.entry || P27.newId('m'), date, at: now(), value, metric: form.elements.metric?.value || 'main' };
     ui.entryId = null;
     change(goal.id, (g, owner) => {
-      g.measurements = g.measurements.filter((e) => e.id !== entry.id).concat(entry);
-      started(g);
-      record(owner, g, 'progress', `Logged ${P27.num(value)}${unit}`, entry.id, date);
+      setStart(owner, g, start);
+      addMeasurement(owner, g, entry);
     }, 'Entry saved');
+  },
+  body: (form, goal) => {
+    const read = (name) => (form.elements[name] ? readNumber(form, name) : null);
+    const found = {};
+    for (const name of ['weight', 'fat', 'weightBaseline', 'fatBaseline']) {
+      found[name] = read(name);
+      if (found[name] === undefined) return false;
+    }
+    if (Object.values(found).every((v) => v === null)) return fieldError(form, 'weight', 'Enter a number.');
+    const startsOnly = found.weight === null && found.fat === null;
+    ui.entryId = null;
+    change(goal.id, (g, owner) => {
+      for (const metric of ['weight', 'fat']) {
+        if (found[`${metric}Baseline`] !== null) g.config[metric].baseline = found[`${metric}Baseline`];
+        if (found[metric] !== null) addMeasurement(owner, g, { id: P27.newId('m'), date: entryDay(), at: now(), value: found[metric], metric });
+      }
+    }, startsOnly ? 'Starting value saved' : 'Entry saved');
   },
   step: (form, goal) => {
     const title = form.elements.step.value.trim();
     if (!title) return fieldError(form, 'step', 'Describe the step.');
     form.elements.step.value = '';
-    change(goal.id, (g) => { g.milestones.push({ id: P27.newId('s'), title, done: false, doneDate: null }); });
-    $('[data-form="step"] input', sheet)?.focus();
+    // The first step comes from the main control, so it is confirmed and can be undone.
+    change(goal.id, (g) => { g.milestones.push({ id: P27.newId('s'), title, done: false, doneDate: null }); }, form.dataset.slot === 'first' ? 'Step added' : undefined);
+    $(`${formKey(form)} input`, sheet)?.focus();
     return false; // keep the quick sheet open for the next step
   },
   note: (form) => {
@@ -1996,6 +2324,7 @@ const FORMS = {
     button.disabled = true;
     Sync.changePassword(current.value, next.value).then((message) => {
       ui.passwordOpen = true;
+      ui.more.advanced = true;
       ui.passwordNote = message || 'Password changed.';
       if (!message) view.querySelector('form[data-form="password"]')?.reset();
       render();
@@ -2009,7 +2338,12 @@ const FORMS = {
       next[d] = readNumber(form, d, { required: true, max: P27.MAX_POINTS, whole: true });
       if (next[d] === undefined) return false;
     }
-    Sync.propose(next).then((message) => { form.reset(); render(); toast(message || 'Proposal sent'); });
+    Sync.propose(next).then((message) => {
+      // The screen may have been redrawn while sending, so reset the form that is there now.
+      if (!message) view.querySelector('form[data-form="propose"]')?.reset();
+      render();
+      toast(message || 'Proposal sent');
+    });
     return false;
   },
 };
@@ -2059,7 +2393,9 @@ function saveGoal(form) {
   } else if (template === 'body') {
     for (const key of ['weight', 'fat']) config[key] = { target: read(`${key}Target`), tolerance: read(`${key}Tolerance`), baseline: read(`${key}Baseline`) };
   } else if (type === 'performance') {
-    Object.assign(config, { direction: f.direction.value, unit: f.perfUnit.value.trim(), target: read('perfTarget'), tolerance: read('tolerance'), min: read('min'), max: read('max'), baseline: read('baseline') });
+    // A hidden box keeps the value the goal already has.
+    const range = f.direction.value === 'range';
+    Object.assign(config, { direction: f.direction.value, unit: f.perfUnit.value.trim(), tolerance: read('tolerance'), baseline: read('baseline'), ...(range ? { min: read('min'), max: read('max') } : { target: read('perfTarget') }) });
     if (!problem && config.direction === 'range' && config.min !== null && config.max !== null && config.min > config.max) return fieldError(form, 'max', 'The maximum must be at least the minimum.');
   }
   if (problem) return false;
@@ -2105,7 +2441,7 @@ document.addEventListener('click', (event) => {
   const el = event.target.closest('[data-act]');
   if (el && !el.disabled) {
     if (!sheet.contains(el)) opener = focusKey(el);
-    ACTIONS[el.dataset.act](el);
+    ACTIONS[el.dataset.act](el, event);
     return;
   }
   const link = event.target.closest('a[href^="#/goal/"]');
@@ -2131,10 +2467,6 @@ document.addEventListener('input', (event) => {
     ui.search = el.value;
     ui.reorder = false;
     $('#goal-list').innerHTML = goalList();
-    $('[data-act="reorder"]').disabled = filtering() || activeGoals().length < 2;
-    $('[data-act="reorder"]').setAttribute('aria-pressed', 'false');
-    $('[data-act="reorder"]').textContent = 'Reorder';
-    $('#reorder-note').hidden = !filtering();
   }
   if (el.id === 'quick-search') {
     ui.quick.search = el.value;
@@ -2145,6 +2477,7 @@ document.addEventListener('input', (event) => {
 document.addEventListener('toggle', (event) => { // remember the open panel across re-renders
   if (event.target.classList?.contains('review-together')) ui.reviewOpen = event.target.open;
   if (event.target.classList?.contains('password')) ui.passwordOpen = event.target.open;
+  if (event.target.dataset?.more) ui.more[event.target.dataset.more] = event.target.open;
 }, true);
 
 document.addEventListener('submit', (event) => {
@@ -2215,12 +2548,20 @@ async function route() {
   ui.editing = !!ui.pendingEdit;
   ui.pendingEdit = false;
   if (page === 'goal' && goalId) {
+    if (goalId !== ui.goalId) ui.more.goal = ui.more.edit = ui.more.starts = false;
     ui.goalId = goalId;
     if (goalId !== 'new' && !findGoal(goalId)) { location.replace(`#/${ui.page}`); return; }
     if (!first) history.replaceState({ inApp: true }, '');
   } else {
     ui.goalId = null;
     ui.page = PAGES.includes(page) ? page : 'overview';
+    ui.more.goal = ui.more.edit = ui.more.starts = false;
+    if (ui.page !== wasPage) {
+      ui.more = {};
+      ui.limit = 10;
+    }
+    if (ui.pendingMore) ui.more[ui.pendingMore] = true;
+    ui.pendingMore = null;
     ui.reorder = false;
     ui.importError = '';
     ui.authError = '';
@@ -2231,6 +2572,17 @@ async function route() {
     window.scrollTo(0, 0);
     $('h1', view)?.focus({ preventScroll: true });
   }
+  showFocus();
+}
+
+/* Focus what an action asked for, opening any "More" around it. */
+function showFocus() {
+  const el = ui.focus && $(ui.focus, sheet.open ? sheet : view);
+  ui.focus = null;
+  if (!el) return;
+  openAround(el);
+  el.focus();
+  el.scrollIntoView({ block: 'center' });
 }
 
 function boot() {
