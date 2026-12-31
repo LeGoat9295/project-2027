@@ -3,7 +3,7 @@
 'use strict';
 
 const P27 = (() => {
-  const SCHEMA_VERSION = 5;
+  const SCHEMA_VERSION = 6;
   const APP_ID = 'project-2027';
   const YEAR_START = '2027-01-01';
   const YEAR_END = '2027-12-31';
@@ -12,6 +12,15 @@ const P27 = (() => {
   const STATUSES = ['not_started', 'in_progress', 'completed'];
   const DIRECTIONS = ['lower', 'higher', 'atmost', 'exact', 'range'];
   const DEFAULT_POINTS = { easy: 30, medium: 50, hard: 100 };
+  // The people in the competition, in order. The database uses the same ids.
+  const PEOPLE = [{ id: 'p1', name: 'Parker' }, { id: 'p2', name: 'Chloe' }, { id: 'p3', name: 'Mom' }, { id: 'p4', name: 'Dad' }];
+  const PERSON_IDS = PEOPLE.map((p) => p.id);
+  const defaultName = (id) => PEOPLE.find((p) => p.id === id)?.name || '';
+  // Bonus goals are ordinary easy goals whose id says so. Each person may have this many live.
+  const BONUS_PREFIX = 'bonus_';
+  const MAX_BONUS = 5;
+  const REGULAR_LIMIT = 30; // with this many live regular goals, a new goal is a bonus goal
+  const isBonus = (goal) => String(goal.id).startsWith(BONUS_PREFIX);
   // Types whose completion percentage may be set by hand (or agreed in a group review).
   const MANUAL_TYPES = ['completion', 'milestone', 'habit'];
   const MAX_POINTS = 1000; // highest value Settings accepts for one goal
@@ -79,8 +88,8 @@ const P27 = (() => {
   const freshState = () => ({
     app: APP_ID,
     schemaVersion: SCHEMA_VERSION,
-    activeProfileId: 'p1',
-    profiles: [newProfile('p1', 'Parker', []), newProfile('p2', 'Chloe', [])],
+    activeProfileId: PERSON_IDS[0],
+    profiles: PEOPLE.map(({ id, name }) => newProfile(id, name, [])),
     settings: { points: { ...DEFAULT_POINTS }, goalsView: 'list', lastExport: null },
   });
 
@@ -342,17 +351,26 @@ const P27 = (() => {
   }
   const goalPoints = (goal, points) => goalCents(goal, points) / 100;
 
-  /* Points are derived, never stored. Archived goals are left out of both earned and possible. */
+  /* Points are derived, never stored. Archived goals are left out of everything.
+     Totals, completion and the difficulty buckets cover regular goals. Bonus goals are counted
+     apart, and their points are added to `earned`, so a bonus never lowers a percentage. */
   function score(profile, points) {
     const goals = profile.goals.filter((g) => !g.archived);
     const blank = () => ({ total: 0, completed: 0, cents: 0, possible: 0, sum: 0 });
     const all = blank();
     const by = Object.fromEntries(DIFFICULTIES.map((d) => [d, blank()]));
+    const bonus = { total: 0, completed: 0, cents: 0 };
     let inProgress = 0;
     for (const goal of goals) {
       const { pct } = completion(goal);
       const cents = goalCents(goal, points);
       const done = goal.status === 'completed';
+      if (isBonus(goal)) {
+        bonus.total++;
+        bonus.cents += cents;
+        if (done) bonus.completed++;
+        continue;
+      }
       if (!done && (goal.status === 'in_progress' || pct > 0)) inProgress++;
       for (const bucket of [all, by[goal.difficulty]]) {
         bucket.total++;
@@ -362,13 +380,36 @@ const P27 = (() => {
         if (done) bucket.completed++;
       }
     }
-    const close = ({ cents, sum, ...bucket }) => ({
+    // pointsPct is a percentage of the regular points possible, never above 100.
+    const close = ({ cents, sum, ...bucket }, extra = 0) => ({
       ...bucket,
-      earned: cents / 100,
+      earned: (cents + extra) / 100,
       completion: bucket.total ? sum / bucket.total : 0, // plain average of goal percentages
-      pointsPct: bucket.possible ? cents / bucket.possible : 0,
+      pointsPct: bucket.possible ? Math.min(100, (cents + extra) / bucket.possible) : 0,
     });
-    return { ...close(all), inProgress, by: Object.fromEntries(DIFFICULTIES.map((d) => [d, close(by[d])])) };
+    return {
+      ...close(all, bonus.cents), inProgress,
+      by: Object.fromEntries(DIFFICULTIES.map((d) => [d, close(by[d])])),
+      bonus: { total: bonus.total, completed: bonus.completed, earned: bonus.cents / 100 },
+    };
+  }
+
+  /* What "Add goal" makes next: 'regular', 'bonus', or 'full' when both limits are reached. */
+  function addKind(profile) {
+    const live = profile.goals.filter((g) => !g.archived);
+    if (live.filter((g) => !isBonus(g)).length < REGULAR_LIMIT) return 'regular';
+    return live.filter(isBonus).length < MAX_BONUS ? 'bonus' : 'full';
+  }
+  const liveBonus = (goals) => goals.filter((g) => isBonus(g) && !g.archived);
+
+  /* Leaderboard order. Ranked: anyone synced who has goals, most points first, compared in whole
+     cents. Equal points share a place and the next one is skipped (1, 1, 3); ties keep the list's
+     order. Everyone else is unranked, with no place. */
+  function standings(people) {
+    const counts = (s) => !s.waiting && s.total + s.bonus.total > 0;
+    const ranked = people.filter(counts).map((s) => ({ ...s, cents: Math.round(s.earned * 100) })).sort((a, b) => b.cents - a.cents);
+    for (const s of ranked) s.place = 1 + ranked.filter((o) => o.cents > s.cents).length;
+    return { ranked, unranked: people.filter((s) => !counts(s)) };
   }
 
   const monthsSoFar = (today) => (today < YEAR_START ? 0 : today > YEAR_END ? 12 : Number(today.slice(5, 7)));
@@ -417,6 +458,7 @@ const P27 = (() => {
       totals: {
         ...totalsOf(shared),
         inProgress: shared.inProgress,
+        bonus: { total: shared.bonus.total, completed: shared.bonus.completed, earned: shared.bonus.earned },
         by: Object.fromEntries(DIFFICULTIES.map((d) => [d, totalsOf(shared.by[d])])),
         monthly: shared.monthly,
       },
@@ -470,7 +512,7 @@ const P27 = (() => {
       const done = row.status === 'completed' && isDay(row.completedOn);
       Object.assign(goal, {
         title,
-        difficulty: DIFFICULTIES.includes(row.difficulty) ? row.difficulty : goal.difficulty,
+        difficulty: isBonus(goal) ? 'easy' : DIFFICULTIES.includes(row.difficulty) ? row.difficulty : goal.difficulty,
         isPrivate: !!row.private || !!mine?.isPrivate,
         archived: !!row.archived,
         status: done ? 'completed' : row.status === 'in_progress' || mine?.status === 'in_progress' ? 'in_progress' : 'not_started',
@@ -481,7 +523,17 @@ const P27 = (() => {
       return goal;
     });
     const sent = new Set(rows.map((r) => r.id));
-    return { ...profile, goals: synced.concat(profile.goals.filter((g) => !sent.has(g.id))) };
+    return { ...profile, goals: capBonus(synced.concat(profile.goals.filter((g) => !sent.has(g.id)))) };
+  }
+
+  /* When joining two copies would leave more live bonus goals than allowed, the extra ones are
+     archived, never deleted: completed ones are kept first, then ones with progress. */
+  function capBonus(goals) {
+    const live = liveBonus(goals);
+    if (live.length <= MAX_BONUS) return goals;
+    const rank = (g) => (g.status === 'completed' ? 0 : hasProgress(g) ? 1 : 2);
+    const keep = new Set([...live].sort((a, b) => rank(a) - rank(b)).slice(0, MAX_BONUS));
+    return goals.map((g) => (isBonus(g) && !g.archived && !keep.has(g) ? { ...g, archived: true } : g));
   }
 
   /* For import: a goal already private on this device or in the synced copy stays private.
@@ -500,17 +552,32 @@ const P27 = (() => {
     return { profile: { ...incoming, goals }, kept };
   }
 
-  /* The comparison column for the other person, built only from what the server let us read.
+  /* Another person's goals as anyone may see them: built field by field, the name only when the goal
+     is not private. From this device's copy while signed out, from the synced rows while signed in. */
+  const publicGoals = (profile, points) => profile.goals.filter((g) => !g.archived).map((g) => ({
+    id: g.id, title: g.isPrivate ? null : g.title, difficulty: g.difficulty, bonus: isBonus(g), status: g.status,
+    completedOn: g.completedAt, pct: completion(g).pct, points: goalPoints(g, points),
+  }));
+  const publicRows = (rows) => rows.filter((r) => !r.archived).sort((a, b) => a.position - b.position).map((r) => ({
+    id: String(r.id), title: r.private || !r.title ? null : String(r.title),
+    difficulty: DIFFICULTIES.includes(r.difficulty) ? r.difficulty : 'easy', bonus: isBonus(r),
+    status: STATUSES.includes(r.status) ? r.status : 'not_started',
+    completedOn: isDay(r.completedOn) ? r.completedOn : null, pct: share(r.pct),
+    points: Number.isFinite(Number(r.points)) ? Number(r.points) : 0,
+  }));
+
+  /* The comparison column for another person, built only from what the server let us read.
      Every value is forced to the expected kind before it reaches the screen. */
   function remoteSide(id, row, goals) {
     const t = row.totals || {};
     const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
-    const bucket = (b = {}) => ({ total: n(b.total), completed: n(b.completed), earned: n(b.earned), possible: n(b.possible), completion: share(b.completion), pointsPct: Math.max(0, Math.min(1, n(b.pointsPct))) });
+    const bucket = (b = {}) => ({ total: n(b.total), completed: n(b.completed), earned: n(b.earned), possible: n(b.possible), completion: share(b.completion), pointsPct: share(b.pointsPct) });
     return {
       id,
-      name: String(row.name || (id === 'p1' ? 'Parker' : 'Chloe')).slice(0, 30),
+      name: String(row.name || defaultName(id)).slice(0, 30),
       ...bucket(t),
       inProgress: n(t.inProgress),
+      bonus: { total: n(t.bonus?.total), completed: n(t.bonus?.completed), earned: n(t.bonus?.earned) },
       by: Object.fromEntries(DIFFICULTIES.map((d) => [d, bucket(t.by?.[d])])),
       monthly: Array.from({ length: 12 }, (_, i) => (t.monthly?.[i] === null || t.monthly?.[i] === undefined ? null : n(t.monthly[i]))),
       recent: goals.filter((g) => g.status === 'completed' && !g.archived && isDay(g.completedOn))
@@ -883,13 +950,18 @@ const P27 = (() => {
     goals: list(object({ id, day }), 500),
     ideas: list(object({ goalId: id, ideaId: text(40), day, done: bool }), MAX_IDEA_HISTORY, (e) => `${e.goalId} ${e.ideaId}`),
   });
-  const profile = object({ id: oneOf('p1', 'p2'), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews, steps });
+  const profileShape = object({ id: oneOf(...PERSON_IDS), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews, steps });
+  const profile = (v, p) => {
+    profileShape(v, p);
+    if (v.goals.some((g) => isBonus(g) && g.difficulty !== 'easy')) bad(`${p}.goals`, 'a bonus goal must be easy');
+    if (liveBonus(v.goals).length > MAX_BONUS) bad(`${p}.goals`, `more than ${MAX_BONUS} live bonus goals`);
+  };
   const points = integer(0, MAX_POINTS);
   const stateShape = object({
     app: oneOf(APP_ID),
     schemaVersion: oneOf(SCHEMA_VERSION),
-    activeProfileId: oneOf('p1', 'p2'),
-    profiles: list(profile, 2),
+    activeProfileId: oneOf(...PERSON_IDS),
+    profiles: list(profile, PEOPLE.length),
     settings: object({ points: object({ easy: points, medium: points, hard: points }), goalsView: oneOf('list', 'cards'), lastExport: nullable(day) }),
   });
 
@@ -897,7 +969,7 @@ const P27 = (() => {
   function validate(state) {
     try {
       stateShape(state, '');
-      if (state.profiles.length !== 2) bad('.profiles', 'expected exactly two profiles');
+      if (state.profiles.map((p) => p.id).join() !== PERSON_IDS.join()) bad('.profiles', 'expected the four profiles in order');
       return null;
     } catch (error) {
       return error.message.replace(/^\./, '');
@@ -948,6 +1020,16 @@ const P27 = (() => {
       data.schemaVersion = 5;
       return data;
     },
+    // 5 to 6: empty profiles for the third and fourth person. Nothing else changes.
+    5: (data) => {
+      if (Array.isArray(data.profiles)) {
+        for (const { id, name } of PEOPLE.slice(2)) if (!data.profiles.some((p) => p?.id === id)) data.profiles.push(newProfile(id, name, []));
+        // Only when every profile is known; anything else is left for the validator to report.
+        if (data.profiles.every((p) => PERSON_IDS.includes(p?.id))) data.profiles.sort((a, b) => PERSON_IDS.indexOf(a.id) - PERSON_IDS.indexOf(b.id));
+      }
+      data.schemaVersion = 6;
+      return data;
+    },
   };
   function migrate(data) {
     let result = data;
@@ -961,6 +1043,7 @@ const P27 = (() => {
 
   return {
     SCHEMA_VERSION, APP_ID, YEAR_START, YEAR_END, DIFFICULTIES, TYPES, STATUSES, DEFAULT_POINTS, MAX_POINTS, TEMPLATE_TYPE, MANUAL_TYPES, MIGRATIONS,
+    PEOPLE, PERSON_IDS, defaultName, MAX_BONUS, REGULAR_LIMIT, BONUS_PREFIX, isBonus, standings, addKind, liveBonus, capBonus, publicGoals, publicRows,
     hasCheckins, isDollars, habitShare, asOf, completion, pctText, pts, goalPoints, monthsSoFar, monthly, summary,
     localDay, dayNum, addDays, weekday, weekStart, isDay, isMonth, formatDay, yearInfo,
     newId, newGoal, freshState,

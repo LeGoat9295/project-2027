@@ -38,7 +38,6 @@ const Sync = (() => {
   const meta = () => Store.loadMeta();
   const setMeta = (changes) => Store.saveMeta({ ...meta(), ...changes });
   const person = () => (config.on && meta().person) || null;
-  const other = () => (person() === 'p1' ? 'p2' : 'p1');
 
   function deviceId() {
     let id = meta().deviceId;
@@ -83,7 +82,7 @@ const Sync = (() => {
 
   /* A failed request as an Error with a kind: offline, expired, moved (another device) or problem. */
   function failure(error, status) {
-    const out = new Error(error.message || 'Request failed');
+    const out = new Error(/p27_bonus_limit/.test(error.message) ? `The server allows ${P27.MAX_BONUS} bonus goals each. Archive one, then sync again.` : error.message || 'Request failed');
     out.kind = /p27_other_device/.test(out.message) ? 'moved'
       : offlineError(error, status) ? 'offline'
         : status === 401 || /JWT/i.test(out.message) ? 'expired' : 'problem';
@@ -179,6 +178,8 @@ const Sync = (() => {
     const mine = remote.people[person()];
     if (meta().mode === 'tracking' && mine.device_id !== deviceId()) setMeta({ mode: 'viewing', lost: true });
     setMeta({ problem: null });
+    // A copy sent before the database was set up for four has no bonus totals: send it once more.
+    if (remote.people[P27.PERSON_IDS[2]] && mine.totals && !mine.totals.bonus) setMeta({ sentHash: null });
     adoptPoints(remote.settings);
     if (meta().mode === 'viewing' || (meta().mode === 'tracking' && !pending())) setMeta({ syncedAt: Date.now() });
     if (JSON.stringify([meta().remote, meta().mode, meta().problem]) !== before) hooks.changed();
@@ -234,11 +235,14 @@ const Sync = (() => {
     const saved = remote.people[who];
     let next = null;
     let keptPrivate = null; // goals where the two sides disagreed about private
+    let extraBonus = 0; // bonus goals the join had to archive to stay within the limit
     if (saved.published_at && (blank || meta().needsMerge === who)) {
       if (!blank && !Store.backup('takeover')) throw new Error('A backup copy could not be saved, so nothing was changed. Free some space and try again.');
       const rows = remote.goals.filter((g) => g.person === who);
       const day = [P27.localDay(new Date(saved.published_at)), hooks.today()].sort()[0];
       next = P27.mergeSynced(local, rows, starters, day);
+      const wasArchived = new Set([...local.goals, ...rows].filter((g) => g.archived).map((g) => g.id));
+      extraBonus = next.goals.filter((g) => P27.isBonus(g) && g.archived && !wasArchived.has(g.id)).length;
       const wasPrivate = new Map(local.goals.map((g) => [g.id, g.isPrivate]));
       keptPrivate = rows.filter((r) => wasPrivate.has(r.id) && wasPrivate.get(r.id) !== !!r.private).map((r) => r.id);
       if (blank && saved.name) next.name = saved.name;
@@ -249,7 +253,11 @@ const Sync = (() => {
       throw new Error('The synced goals could not be saved on this device, so nothing was changed.');
     }
     setMeta({ mode: 'tracking', lost: false, problem: null, sentHash: null, needsMerge: null, keptPrivate: keptPrivate?.length ? keptPrivate : null });
-    if (keptPrivate?.length) hooks.notify(`${keptPrivate.length === 1 ? '1 goal was' : `${keptPrivate.length} goals were`} kept private. See Settings.`);
+    const notes = [
+      extraBonus ? `${extraBonus === 1 ? '1 bonus goal was' : `${extraBonus} bonus goals were`} archived: ${P27.MAX_BONUS} is the most.` : '',
+      keptPrivate?.length ? `${keptPrivate.length === 1 ? '1 goal was' : `${keptPrivate.length} goals were`} kept private. See Settings.` : '',
+    ].filter(Boolean);
+    if (notes.length) hooks.notify(notes.join(' '));
     await publish();
   }
 
@@ -298,9 +306,10 @@ const Sync = (() => {
       return error.kind === 'offline' ? 'Cannot reach the server. Check your connection and try again.'
         : `Signed in, but the database did not answer correctly. Check that setup.sql was run. (${error.message})`;
     }
-    if (remote.me !== 'p1' && remote.me !== 'p2') {
+    // Also the answer of a database that has not had the family setup run, for a new person.
+    if (!P27.PERSON_IDS.includes(remote.me) || !remote.people?.[remote.me]) {
       await dropSession();
-      return 'This account is not linked to either profile. Check the two email addresses used in setup.sql.';
+      return 'This account is not linked to anyone yet. Check the email addresses used in setup.sql.';
     }
     const previous = meta();
     const same = previous.person === remote.me;
@@ -395,20 +404,24 @@ const Sync = (() => {
 
   /* ---------- Comparison ---------- */
 
-  /* Both columns while signed in: this device's own summary, and the server's copy of the other. */
+  /* Everyone, in order, while signed in: this device's own summary, and the server's copy of each
+     other person. `goals` holds only what anyone may see. Someone with nothing on the server (not
+     joined, not synced, or a database without them) is `waiting`; this device's copy of another
+     person is never used. */
   function sides() {
     const state = hooks.state();
     const me = person();
     const { people = {}, goals = [] } = meta().remote || {};
-    return ['p1', 'p2'].map((id) => {
+    return P27.PERSON_IDS.map((id) => {
       const row = people[id];
       if (row?.published_at && (id !== me || meta().mode === 'viewing')) {
-        return { ...P27.remoteSide(id, row, goals.filter((g) => g.person === id)), at: row.published_at, stalePoints: !!row.points_used && P27.DIFFICULTIES.some((d) => row.points_used[d] !== state.settings.points[d]) };
+        const rows = goals.filter((g) => g.person === id);
+        return { ...P27.remoteSide(id, row, rows), goals: P27.publicRows(rows), at: row.published_at, stalePoints: !!row.points_used && P27.DIFFICULTIES.some((d) => row.points_used[d] !== state.settings.points[d]) };
       }
-      const local = P27.summary(profileOf(id), state.settings.points, hooks.today());
-      if (id === me) return { ...local, reviewable: [] };
-      const blank = P27.summary({ id, name: local.name, goals: [] }, state.settings.points, hooks.today());
-      return { ...blank, monthly: blank.monthly.map(() => null), waiting: true };
+      const profile = profileOf(id);
+      if (id === me) return { ...P27.summary(profile, state.settings.points, hooks.today()), goals: P27.publicGoals(profile, state.settings.points), reviewable: [] };
+      const blank = P27.summary({ id, name: row?.name || profile.name, goals: [] }, state.settings.points, hooks.today());
+      return { ...blank, goals: [], monthly: blank.monthly.map(() => null), waiting: true };
     });
   }
 
@@ -422,7 +435,7 @@ const Sync = (() => {
   }
 
   return {
-    on: config.on, error: config.error || '', init, person, other, meta, status, changed, now, signIn, signOut, forget,
+    on: config.on, error: config.error || '', init, person, meta, status, changed, now, signIn, signOut, forget,
     takeOver, viewOnly, changePassword, propose, respond, sides, photos,
   };
 })();

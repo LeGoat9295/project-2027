@@ -124,7 +124,7 @@ const ui = {
   page: 'overview', goalId: null, quick: null, editing: false, dirty: false, entryId: null, calMonth: null,
   search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
   more: {}, closed: {}, allWins: false, breakUp: null, pendingMore: null, focus: null, timeline: 'all', limit: 10, reviewMonth: null, showAllToday: false, importError: '',
-  photo: null, photosOf: null, photosPage: null, collageOpen: false, addingStep: false,
+  photo: null, photosOf: null, photosPage: null, collageOpen: false, addingStep: false, person: null, boardFrom: null,
   authError: '', authBusy: false, passwordOpen: false, passwordNote: '',
 };
 
@@ -134,6 +134,7 @@ const profile = () => state.profiles.find((p) => p.id === state.activeProfileId)
 const findGoal = (goalId, from = profile()) => from.goals.find((g) => g.id === goalId);
 const activeGoals = () => profile().goals.filter((g) => !g.archived);
 const points = () => state.settings.points;
+const BONUS_FULL = `You already have ${P27.MAX_BONUS} bonus goals.`;
 const defaultPointsText = P27.DIFFICULTIES.map((d) => P27.DEFAULT_POINTS[d]).join('/');
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
@@ -146,7 +147,7 @@ function commit(change, publish = true) {
   if (result === 'invalid') {
     const problem = P27.validate(state);
     state = JSON.parse(before);
-    toast(`Not saved. ${problem}`);
+    toast(problem.includes('live bonus goals') ? BONUS_FULL : `Not saved. ${problem}`);
     return false;
   }
   if (result === 'conflict') {
@@ -707,28 +708,19 @@ function monthChart(title, values) {
   return `<figure class="chart"><svg viewBox="0 0 320 160" role="img" aria-label="${esc(`${title}: ${values.map((v, i) => `${MONTHS[i]} ${P27.num(v)}`).join(', ')}`)}"><line class="grid" x1="4" x2="316" y1="134" y2="134"/>${bars}</svg>${table(values.map((v, i) => [MONTHS[i], P27.num(v)]))}</figure>`;
 }
 
-/* Two series side by side, one pair per month. Null months are left blank; values are in the table. */
-function pairChart(title, series) {
-  const high = Math.max(...series.flatMap((s) => s.values.map((v) => v ?? 0)), 1);
-  const x = (i) => 36 + i * 23.5;
-  const grid = [0, high / 2, high].map((v) => `<line class="grid" x1="32" x2="318" y1="${134 - (v / high) * 116}" y2="${134 - (v / high) * 116}"/><text x="28" y="${137 - (v / high) * 116}" text-anchor="end">${esc(barLabel(Math.round(v)))}</text>`).join('');
-  const columns = series.map((s, n) => s.values.map((v, i) => (v ? `<rect class="${n ? 'column-b' : 'column'}" x="${x(i) + n * 9}" y="${134 - (v / high) * 116}" width="8" height="${(v / high) * 116}"/>` : '')).join('')).join('');
-  const show = (v) => (v === null ? '' : P27.pts(v));
-  const spoken = series.map((s) => `${s.name}: ${s.values.map((v, i) => (v === null ? '' : `${MONTHS[i]} ${show(v)}`)).filter(Boolean).join(', ')}`).join('. ');
-  return `<figure class="chart"><p class="legend">${series.map((s, n) => `<span><span class="swatch${n ? ' b' : ''}" aria-hidden="true"></span>${esc(s.name)}</span>`).join('')}</p>
-    <svg viewBox="0 0 320 160" role="img" aria-label="${esc(`${title}. ${spoken}`)}">${grid}${columns}${MONTHS.map((m, i) => `<text x="${x(i) + 8.5}" y="152" text-anchor="middle">${m}</text>`).join('')}</svg>
-    <details class="data"><summary>View data</summary><table><thead><tr><th scope="col">Month</th>${series.map((s) => `<th scope="col">${esc(s.name)}</th>`).join('')}</tr></thead>
-    <tbody>${MONTHS.map((m, i) => `<tr><th scope="row">${m}</th>${series.map((s) => `<td>${show(s.values[i])}</td>`).join('')}</tr>`).join('')}</tbody></table></details></figure>`;
-}
-
 const hbars = (rows) => `<ul class="hbars">${rows.map((r) => `<li><span class="hbar-name">${esc(r.name)}</span><span class="hbar-value">${esc(r.value)}</span>${bar(r.pct ?? 0, '', r.name)}</li>`).join('')}</ul>`;
 
 /* ---------- Screens ---------- */
 
 /* Main screens drop a trailing ".00"; nothing is ever rounded away. */
 const shortPts = (n) => P27.pts(n).replace(/\.00$/, '');
-/* The other person's stored name. */
-const otherName = () => (Sync.person() ? nameOf(Sync.other()) : state.profiles.find((p) => p.id !== state.activeProfileId).name);
+/* Everyone in order, each with their totals and the goals anyone may see (`goals`). */
+const everyone = () => (Sync.person() ? Sync.sides()
+  : state.profiles.map((p) => ({ ...P27.summary(p, points(), today()), goals: P27.publicGoals(p, points()) })));
+const doneText = (s) => `${s.completed} of ${s.total} done${s.bonus.completed ? ` · ${s.bonus.completed} bonus` : ''}`;
+const ordinal = (n) => `${n}${['th', 'st', 'nd', 'rd'][n] || 'th'}`;
+const bonusTag = (goal) => (P27.isBonus(goal) ? '<span class="row-sub bonus-tag">Bonus</span>' : '');
+const bonusFlag = (goal) => (P27.isBonus(goal) ? `<p class="flag">Bonus goal · ${shortPts(points().easy)} points</p>` : '');
 const daysLine = (year) => (year.before ? `Starts in ${plural(year.startsIn, 'day')}` : year.after ? '2027 is over' : `${plural(year.daysLeft, 'day')} left`);
 /* Today, or the last day of 2027 once the year is over: the date a main-screen save uses. */
 const entryDay = () => [today(), P27.YEAR_END].sort()[0];
@@ -744,8 +736,8 @@ function profileMenu() {
   const items = Sync.person()
     ? '<a class="btn ghost" href="#/settings">Account</a>'
     : state.profiles.map((p) => btn('profile', esc(p.name), { arg: p.id, cls: 'ghost', extra: p.id === state.activeProfileId ? 'aria-current="true"' : '' })).join('');
-  return `<details class="menu profile-menu"><summary class="btn secondary" aria-label="Profile: ${esc(profile().name)}">${esc(profile().name)} ${icon('down')}</summary>
-    <div class="menu-list">${items}<a class="btn ghost" href="#/compete">Compare</a></div></details>`;
+  return `<details class="menu profile-menu"><summary class="btn secondary" aria-label="Profile: ${esc(profile().name)}"><span>${esc(profile().name)}</span> ${icon('down')}</summary>
+    <div class="menu-list">${items}<a class="btn ghost" href="#/compete">Leaderboard</a></div></details>`;
 }
 
 /* The header shows sync only when something is wrong. */
@@ -766,6 +758,8 @@ const stepsText = (goal) => `${stepCount(goal)} of ${plural(goal.milestones.leng
 /* Days checked off in 2027, from the goal's start date: what the percentage counts. */
 const daysDone = (goal) => goal.checkins.filter((d) => d >= (goal.startDate > P27.YEAR_START ? goal.startDate : P27.YEAR_START) && d <= entryDay()).length;
 /* A lift or a distance is a best result, not a running count. Judged by the unit alone. */
+/* +1 is for small counts. A percentage is typed as a total instead. */
+const countsByOne = (goal) => goal.config.target !== null && goal.config.target <= 50 && !/^percent/i.test(goal.config.unit.trim());
 const isBest = (goal) => goal.type === 'numerical' && !P27.templateOf(goal) && /^(lbs?|pounds?|miles?|mi)$/i.test(goal.config.unit.trim());
 const canAddOne = (goal) => goal.type === 'numerical' && !P27.isDollars(goal) && !isBest(goal);
 const weekText = (s) => (s.weekCount >= s.weekNeed ? 'Done this week' : `${s.weekCount} of ${s.weekNeed} this week`);
@@ -817,7 +811,7 @@ function goalRow(goal, { plusOne = false, reorder = null, grouped = false, thick
   const value = done ? doneMark(goal) : esc(shortValue(goal));
   const under = grouped && goal.type === 'milestone' && !done; // a project's words sit under its bar
   return `<li class="row"><a class="row-main" href="#/goal/${esc(goal.id)}">
-      <span class="row-text"><span class="row-title">${esc(goal.title)}</span></span>
+      <span class="row-text"><span class="row-title">${esc(goal.title)}</span>${bonusTag(goal)}</span>
       <span class="row-metric">${under ? '' : value}</span>
       ${done ? '' : meter(goal, thick || (grouped && goal.type !== 'habit') ? 'thick' : '')}
       ${under && value ? `<span class="row-sub under">${value}</span>` : ''}
@@ -832,7 +826,8 @@ const groupedRows = (goals) => `<div class="goal-groups">${GROUPS.map(([key, nam
   const inside = goals.filter((g) => types.includes(g.type));
   if (!inside.length) return '';
   const open = !ui.closed[key];
-  return `<section class="goal-group"><h2>${btn('toggleGroup', `<span>${name} <b>${inside.length}</b></span>${icon(open ? 'up' : 'down')}`, { arg: key, cls: 'group-head', extra: `aria-expanded="${open}"` })}</h2>
+  const bonus = inside.filter(P27.isBonus).length;
+  return `<section class="goal-group"><h2>${btn('toggleGroup', `<span>${name} <b>${inside.length - bonus}${bonus ? ` · ${bonus} bonus` : ''}</b></span>${icon(open ? 'up' : 'down')}`, { arg: key, cls: 'group-head', extra: `aria-expanded="${open}"` })}</h2>
     ${open ? rows(inside, { grouped: true }) : ''}</section>`;
 }).join('')}</div>`;
 
@@ -934,16 +929,37 @@ function ideasBlock(goal) {
   return more('ideas', `${full && ideas.some((i) => !i.item) ? '<p class="muted">Today is full.</p>' : ''}<ul class="ideas">${list}</ul>`, 'Ideas for today');
 }
 
+/* Where I stand, in one row on the Overview. */
 function versusRow() {
-  const me = profile();
-  const link = (href, text) => `<a class="link-row" href="${href}"><span>${text}</span>${href === '#/compete' ? '<small class="muted">Compare</small>' : ''}${icon('right')}</a>`;
-  const sides = Sync.person() ? Sync.sides() : state.profiles.map((p) => P27.summary(p, points(), today()));
-  const theirs = sides.find((s) => s.id !== me.id);
-  if (theirs.waiting) return link('#/compete', `${esc(otherName())}: not synced yet`);
-  if (!Sync.person() && !state.profiles.find((p) => p.id !== me.id).goals.length) {
-    return Sync.on ? link('#/settings', `Sign in to see ${esc(theirs.name)}`) : link('#/compete', `Set up ${esc(theirs.name)}'s goals`);
+  const me = state.activeProfileId;
+  const all = everyone();
+  const { ranked, unranked } = P27.standings(all);
+  const link = (href, text, line2 = '') => `<a class="link-row" href="${href}"><span>${text}${line2 ? `<small class="muted row-line2">${line2}</small>` : ''}</span>${href === '#/compete' ? '<small class="muted">Leaderboard</small>' : ''}${icon('right')}</a>`;
+  if (!Sync.person() && !state.profiles.some((p) => p.id !== me && p.goals.length)) {
+    return Sync.on ? link('#/settings', 'Sign in to see everyone') : link('#/compete', "Set up everyone's goals");
   }
-  return link('#/compete', `${esc(theirs.name)} ${shortPts(theirs.earned)} pts`);
+  const mine = ranked.find((s) => s.id === me);
+  const others = ranked.filter((s) => s.id !== me);
+  if (!others.length) return link('#/compete', Sync.person() ? 'Nobody else has synced yet' : 'Leaderboard');
+  const missing = unranked.filter((s) => s.id !== me);
+  const line2 = !missing.length ? ''
+    : Sync.person() ? (missing.length === 1 ? `${esc(missing[0].name)} not synced yet` : `${missing.length} not synced yet`)
+      : (missing.length === 1 ? `${esc(missing[0].name)} has no goals yet` : `${missing.length} have no goals yet`);
+  let text;
+  if (!mine) text = 'See the leaderboard';
+  else if (ranked.every((s) => !s.cents)) text = 'No points yet';
+  else {
+    const leaders = ranked.filter((s) => s.place === 1);
+    const tied = others.filter((s) => s.place === mine.place);
+    const gap = (to) => shortPts((to.cents - mine.cents) / 100);
+    if (mine.place === 1) {
+      text = !tied.length ? `You lead by ${shortPts((mine.cents - others[0].cents) / 100)}`
+        : tied.length === 1 ? `Tied for 1st with ${esc(tied[0].name)}` : `Tied for 1st with ${tied.length} others`;
+    } else {
+      text = `${tied.length ? 'Tied for' : "You're"} ${ordinal(mine.place)} of ${ranked.length} · ${gap(leaders[0])} behind ${leaders.length === 1 ? esc(leaders[0].name) : '1st'}`;
+    }
+  }
+  return link('#/compete', text, line2);
 }
 
 function renderOverview() {
@@ -957,7 +973,7 @@ function renderOverview() {
   const hero = `<div class="hero card"><div class="summary">${ring(s.completion)}
       <div class="hero-stats">
         <p><strong>${shortPts(s.earned)}</strong> points</p>
-        <p class="muted">${s.completed} of ${s.total} done · ${daysLine(year)}</p>
+        <p class="muted">${doneText(s)} · ${daysLine(year)}</p>
       </div></div>${versusRow()}</div>`;
   return `${head}<div class="columns"><div>${hero}${collageReady()}</div><div>${todayHtml}
     ${pinned.length ? section('Pinned', rows(pinned, { plusOne: true, thick: true }, 'pins')) : ''}</div></div>`;
@@ -978,7 +994,7 @@ function goalList() {
   const search = ui.search.trim().toLowerCase();
   const shown = all.filter((g) => (ui.show === 'all' || (ui.show === 'done') === (g.status === 'completed'))
     && (ui.status === 'all' || g.status === ui.status)
-    && (ui.difficulty === 'all' || g.difficulty === ui.difficulty)
+    && (ui.difficulty === 'all' || (ui.difficulty === 'bonus' ? P27.isBonus(g) : !P27.isBonus(g) && g.difficulty === ui.difficulty))
     && (ui.category === 'all' || g.category === ui.category)
     && (!search || `${g.title} ${g.description} ${g.category}`.toLowerCase().includes(search)));
   const filtered = filtering() && !ui.more.goals
@@ -991,7 +1007,7 @@ function goalList() {
     const value = done ? doneMark(g) : esc(shortValue(g));
     return `<li class="card goal-card"><a href="#/goal/${esc(g.id)}">
       ${g.pinned || g.isPrivate ? `<span class="card-icons">${g.pinned ? `<span role="img" aria-label="Pinned">${icon('pin')}</span>` : ''}${g.isPrivate ? `<span role="img" aria-label="Private">${icon('lock')}</span>` : ''}</span>` : ''}
-      <span class="row-title">${esc(g.title)}</span>
+      <span class="row-title">${esc(g.title)}</span>${bonusTag(g)}
       ${value ? `<span class="card-metric">${value}</span>` : ''}
       ${done ? '' : meter(g)}
     </a>${P27.hasCheckins(g) && !done ? checkButton(g) : ''}</li>`;
@@ -1008,7 +1024,7 @@ function goalFilters(all, archived) {
       ${btn('clearSearch', icon('x'), { cls: 'icon-btn', aria: 'Clear search' })}</div>
     <div class="filters">
       ${options('status', 'Status', [['all', 'Any'], ['not_started', 'Not started'], ['in_progress', 'In progress']])}
-      ${options('difficulty', 'Difficulty', [['all', 'Any'], ...P27.DIFFICULTIES.map((d) => [d, cap(d)])])}
+      ${options('difficulty', 'Difficulty', [['all', 'Any'], ...P27.DIFFICULTIES.map((d) => [d, cap(d)]), ['bonus', 'Bonus']])}
       ${options('category', 'Category', [['all', 'Any'], ...categories.map((c) => [c, c])])}
     </div>
     <div class="buttons" role="group" aria-label="View">
@@ -1153,9 +1169,8 @@ function signInForm() {
 function accountBody() {
   if (Sync.error) return `<p class="error-text" role="alert">${icon('alert')} ${esc(Sync.error)}</p>`;
   const who = Sync.person();
-  const other = esc(otherName());
   if (!who) {
-    return `<p>Sign in to sync and see ${other}.</p>${signInForm()}
+    return `<p>Sign in to sync and see everyone.</p>${signInForm()}
       <p class="hint">No sign-up here. Forgot it? Ask the owner.</p>`;
   }
   const m = Sync.meta();
@@ -1172,8 +1187,8 @@ function accountBody() {
       ${problem}<div class="buttons">${takeOverButton()}${out}</div>`;
   }
   const kept = (m.keptPrivate || []).map((id) => findGoal(id)).filter((g) => g?.isPrivate);
-  const keptNote = kept.length ? `<p role="status">Kept private because this device and your synced copy disagreed: ${kept.map((g) => esc(g.title)).join(', ')}. To share one, edit it and untick “Hide this goal's name from ${other}”.</p>` : '';
-  return `${head}${keptNote}<p class="hint">${other} sees your scores, and the names and photos of goals you haven't hidden. Your notes and numbers stay on this phone.</p>
+  const keptNote = kept.length ? `<p role="status">Kept private because this device and your synced copy disagreed: ${kept.map((g) => esc(g.title)).join(', ')}. To share one, edit it and untick “Hide this goal's name from others”.</p>` : '';
+  return `${head}${keptNote}<p class="hint">Everyone else sees your scores, and the names and photos of goals you haven't hidden. Your notes and numbers stay on this phone.</p>
     ${m.problem ? `<p class="error-text" role="alert">${icon('alert')} Sync problem: ${esc(m.problem)}. Your changes are saved here and will be sent later.</p>` : ''}
     <div class="buttons">${m.problem ? btn('syncNow', 'Sync now') : ''}${out}</div>`;
 }
@@ -1196,32 +1211,33 @@ function accountTools() {
 function pointsGroup() {
   const p = points();
   const inputs = `<div class="trio">${P27.DIFFICULTIES.map((d) => numberField(cap(d), d, p[d], { inputmode: 'numeric' })).join('')}</div>`;
-  const compare = `<a class="btn secondary" href="#/compete">${icon('trophy')} Open comparison</a>`;
+  const compare = `<a class="btn secondary" href="#/compete">${icon('trophy')} Open leaderboard</a>`;
+  const bonusHint = '<p class="hint">Bonus goals are worth the Easy value.</p>';
   if (!Sync.person()) {
     return `<form data-form="points" novalidate>${inputs}
-      <label class="checkbox"><input type="checkbox" name="agree"> We both agree to these values</label>
-      <div class="buttons"><button class="btn secondary">Save points</button>${btn('resetPoints', `Reset to ${defaultPointsText}`, { cls: 'ghost' })}</div></form>${compare}`;
+      <label class="checkbox"><input type="checkbox" name="agree"> We all agree to these values</label>
+      <div class="buttons"><button class="btn secondary">Save points</button>${btn('resetPoints', `Reset to ${defaultPointsText}`, { cls: 'ghost' })}</div></form>${bonusHint}${compare}`;
   }
   const q = Sync.meta().remote?.proposal;
   const mine = q?.from_person === Sync.person();
   const waiting = !q ? ''
-    : `<div id="proposal" tabindex="-1">${mine ? `<p>You proposed ${valuesText(q)}. Waiting for an answer.</p><div class="buttons">${btn('declinePoints', 'Withdraw', { id: q.id })}</div>`
-      : `<p><strong>${esc(nameOf(q.from_person))}</strong> proposes ${valuesText(q)}.</p><div class="buttons">${btn('acceptPoints', 'Accept', { id: q.id, cls: 'primary' })}${btn('declinePoints', 'Decline', { id: q.id })}</div>`}</div>`;
-  return `<p class="muted">Shared by both of you: ${valuesText(p)}</p>${waiting}
+    : `<div id="proposal" tabindex="-1">${mine ? `<p>You proposed ${valuesText(q)}. Waiting for one person to accept.</p><div class="buttons">${btn('declinePoints', 'Withdraw', { id: q.id })}</div>`
+      : `<p><strong>${esc(nameOf(q.from_person))}</strong> proposes ${valuesText(q)}.</p><div class="buttons">${btn('acceptPoints', 'Accept', { id: q.id, cls: 'primary' })}${btn('declinePoints', 'Decline', { id: q.id })}</div><p class="hint">One answer settles it for everyone.</p>`}</div>`;
+  return `<p class="muted">Shared by all four: ${valuesText(p)}</p>${waiting}
     ${q && !mine ? '' : `<form data-form="propose" novalidate>${inputs}<button class="btn secondary">Propose new values</button></form>
-    <p class="hint">Nothing changes until the other person accepts.</p>`}${compare}`;
+    <p class="hint">Nothing changes until one other person accepts.</p>`}${bonusHint}${compare}`;
 }
 
 function advanced() {
   const who = Sync.person();
   const singles = (who ? [profile()] : state.profiles).map((x) => btn('exportOne', `Save only ${esc(x.name)}'s backup`, { arg: x.id })).join('');
   return `${group('Points', pointsGroup())}
-    ${who ? '' : group('Switch profile', `<div class="buttons">${state.profiles.map((x) => btn('profile', esc(x.name), { arg: x.id, cls: 'toggle', extra: `aria-pressed="${x.id === state.activeProfileId}"` })).join('')}</div>`)}
+    ${who ? '' : group('Switch profile', `<div class="duo">${state.profiles.map((x) => btn('profile', esc(x.name), { arg: x.id, cls: 'toggle', extra: `aria-pressed="${x.id === state.activeProfileId}"` })).join('')}</div>`)}
     ${group('Account', accountTools())}
     ${group('One person', `<div class="buttons">${singles}</div><p class="hint">Use this file to share with one person.</p>
       ${Store.latestBackup('takeover') ? `<div class="buttons">${btn('exportTakeover', 'Save the copy from before syncing', { cls: 'ghost' })}</div>` : ''}`)}
     ${group('Install on iPhone', `<ol><li>Open this app's https web address in Safari.</li><li>Tap the Share button.</li><li>Tap "Add to Home Screen", then "Add".</li><li>Open it from the home screen and enter your data there.</li></ol>`)}
-    <p class="hint">PROJECT 2027 · version 1.5 · data format ${P27.SCHEMA_VERSION}</p>
+    <p class="hint">PROJECT 2027 · version 1.6 · data format ${P27.SCHEMA_VERSION}</p>
     <div class="card danger"><p>Erases everything on this phone.${who ? ' The online copy stays.' : ''}</p>${btn('reset', 'Reset all data', { cls: 'destructive' })}</div>`;
 }
 
@@ -1229,16 +1245,16 @@ function renderSettings() {
   const { lastExport } = state.settings;
   const who = Sync.person();
   const card = (title, body) => section(title, `<div class="card">${body}</div>`);
-  const both = state.profiles.every((p) => p.goals.length);
+  const several = state.profiles.filter((p) => p.goals.length).length > 1;
   return `${pageHead('Settings')}
     ${Sync.on || Sync.error ? card('Account', accountBody()) : ''}
     ${card('Backup', `<p class="muted">${lastExport ? `Last backup: ${short(lastExport)}` : 'No backup yet.'}</p>
       <div class="buttons">${btn('export', 'Save backup')}${btn('import', 'Restore backup', { extra: 'id="import-btn"' })}</div>
-      <p class="hint">Backups include private notes, health and money. Keep them safe. Photos are not included.${both ? ' Includes both people.' : ''}${who ? ' Restore replaces your goals only.' : ''}</p>
+      <p class="hint">Backups include private notes, health and money. Keep them safe. Photos are not included.${several ? ' Includes everyone on this phone.' : ''}${who ? ' Restore replaces your goals only.' : ''}</p>
       <input type="file" id="import-file" accept=".json,application/json" data-change="importFile" hidden>
       ${ui.importError ? `<p class="error-text" role="alert">${icon('alert')} ${esc(ui.importError)}</p>` : ''}`)}
     ${card('Your name', `<form data-form="rename" novalidate class="inline-form">${field('Your name', 'name', profile().name, { maxlength: 30 })}<button class="btn secondary">Save</button></form>
-      ${who ? '' : '<p class="hint">Anyone using this phone can see both profiles.</p>'}`)}
+      ${who ? '' : '<p class="hint">Anyone using this phone can see all four profiles.</p>'}`)}
     ${more('advanced', advanced(), 'Advanced')}`;
 }
 
@@ -1264,16 +1280,16 @@ function photoStrip(goal) {
   const own = Photos.of(state.activeProfileId).filter((p) => p.goalId === goal.id);
   const can = canAddPhotos() && !goal.archived;
   if (!can && !own.length) return '';
-  const who = goal.isPrivate ? 'Private goal: photos stay on this phone.' : Sync.person() ? `${esc(otherName())} can see these.` : '';
+  const who = goal.isPrivate ? 'Private goal: photos stay on this phone.' : Sync.person() ? 'Everyone can see these.' : '';
   return `<div class="photos">${can ? `${btn('addPhoto', ui.addingPhoto ? 'Adding…' : `${icon('camera')} Add photo`, { id: goal.id, cls: 'secondary wide', disabled: ui.addingPhoto })}` : ''}
     ${own.length ? `<div class="thumbs strip">${own.map(thumb).join('')}</div>` : ''}
     ${who ? `<p class="hint">${who}</p>` : ''}</div>`;
 }
 
-/* The way in from Activity and Compare: the newest photos of both people. */
+/* The way in from Activity and the Leaderboard: the newest photos of everyone. */
 function photosCard() {
   const recent = state.profiles.flatMap((p) => Photos.of(p.id)).sort((a, b) => b.day.localeCompare(a.day) || b.at - a.at).slice(0, 4);
-  return `<a class="card photos-card" href="#/photos"><span class="link-row"><span>Photos</span>${recent.length ? '' : '<small class="muted">None yet</small>'}${icon('right')}</span>
+  return `<a class="card photos-card" href="#/photos"><span class="link-row"><span>Photos</span><small class="muted">${recent.length ? 'Everyone' : 'None yet'}</small>${icon('right')}</span>
     ${recent.length ? `<span class="thumbs">${recent.map((p) => `<span class="thumb"><img data-photo="${esc(p.id)}" alt=""></span>`).join('')}</span>` : ''}</a>`;
 }
 
@@ -1284,9 +1300,10 @@ function collageReady() {
   if (day < `${monthKey(1)}-01` || day > '2028-01-31' || (!year && Number(day.slice(8)) > 7)) return '';
   const key = year ? '2027' : monthKey(Number(day.slice(5, 7)) - 2);
   const mine = Photos.inCollage(state.activeProfileId, key).length;
-  if (!mine && !state.profiles.some((p) => Photos.inCollage(p.id, key).length)) return '';
+  const others = state.profiles.filter((p) => p.id !== state.activeProfileId && Photos.inCollage(p.id, key).length);
+  if (!mine && !others.length) return '';
   const name = year ? '2027' : P27.formatDay(`${key}-01`, { month: 'long' });
-  return `<a class="card link-row ready" href="#/photos" data-act="openCollage" data-arg="${key}">${icon('camera')}<span>${mine ? `Your ${name} collage is ready` : `${esc(otherName())}'s ${name} collage is ready`}</span>${icon('right')}</a>`;
+  return `<a class="card link-row ready" href="#/photos" data-act="openCollage" data-arg="${key}">${icon('camera')}<span>${mine ? `Your ${name} collage is ready` : others.length === 1 ? `${esc(personName(others[0].id))}'s ${name} collage is ready` : `${name} collages are ready`}</span>${icon('right')}</a>`;
 }
 
 let shownCollage = null; // {name, blob}: what "Save or share" sends
@@ -1299,7 +1316,7 @@ function collageOf(owner, key) {
   const facts = [plural(count, 'photo')];
   if (goals.length) facts.push(`${plural(goals.length, 'goal')} done`);
   if (year) {
-    const side = Sync.person() ? Sync.sides().find((s) => s.id === owner) : P27.summary(state.profiles.find((p) => p.id === owner), points(), today());
+    const side = everyone().find((s) => s.id === owner);
     facts.push(`${shortPts(side.earned)} points`);
   }
   return { owner, month: key, title: monthTitle(key), name: personName(owner), line: facts.join(' · '), done: goals.map((g) => g.title) };
@@ -1339,7 +1356,7 @@ function renderPhotos() {
       : owner === me && Photos.waiting() ? `${plural(Photos.waiting(), 'photo')} waiting to share.` : '';
   const left = owner === me ? photos.filter((p) => !Photos.shared(p)).length : 0;
   return `${pageHead('Photos', { back: `<a class="btn ghost back" href="#/activity" aria-label="Back to Activity">${icon('left')}</a>` })}
-    <div class="segmented" role="group" aria-label="Whose photos">${people}</div>
+    <div class="segmented people" role="group" aria-label="Whose photos">${people}</div>
     <div class="pager">${step(at - 1, 'left', 'Earlier')}<h2>${monthTitle(key)}</h2>${step(at + 1, 'right', 'Later')}</div>
     ${note && Sync.person() ? `<p class="hint" role="status">${note}</p>` : ''}
     ${usable && !finished && key !== '2027' ? btn('collageOpen', open ? 'Hide collage' : 'See collage so far', { cls: 'secondary wide' }) : ''}
@@ -1385,7 +1402,8 @@ function photoView() {
       ${btn('deletePhoto', 'Delete photo', { arg: p.id, cls: 'destructive' })}` : ''}</div>`;
 }
 
-/* Competition: built only from P27.summary, never from raw goals. */
+/* Competition: built only from everyone(): P27.summary plus the public goal list, or what the
+   server let us read. Never from another person's raw goals. */
 
 const percentSource = (source, date) => ({ complete: 'Marked complete', carried: `Carried over from your other device, ${date && short(date)}`, calculated: 'Calculated', manual: `Manual, set ${date && short(date)}`, agreed: `Agreed ${date && short(date)}` })[source];
 
@@ -1400,46 +1418,140 @@ function reviewForm(s) {
     </form>`;
 }
 
-function renderCompete() {
+const updatedLine = (at) => (at ? `<p class="hint">Updated ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</p>` : '');
+const backTo = (href, label) => `<a class="btn ghost back" href="${href}" aria-label="Back to ${label}">${icon('left')}</a>`;
+
+function headline(ranked) {
+  if (ranked.length < 2) return Sync.person() ? 'Waiting for others to sync' : 'No goals to compare yet';
+  if (!ranked[0].cents) return 'No points yet';
+  const leaders = ranked.filter((s) => s.place === 1);
+  if (leaders.length === 1) {
+    const gap = shortPts((ranked[0].cents - ranked[1].cents) / 100);
+    return ranked[0].id === state.activeProfileId ? `You lead by ${gap}` : `${esc(ranked[0].name)} leads by ${gap}`;
+  }
+  if (leaders.length === 2) return `${esc(leaders[0].name)} and ${esc(leaders[1].name)} are tied for the lead`;
+  return leaders.length === P27.PEOPLE.length ? 'Everyone is tied' : `${leaders.length}-way tie for the lead`;
+}
+
+/* One row of the leaderboard. `scored` is false while nobody has any points, so no places show. */
+function boardRow(s, ranked, scored) {
+  const me = s.id === state.activeProfileId;
+  const you = me ? '<span class="you">You</span>' : '';
+  const stale = s.stalePoints ? `<span class="board-meta">Old point values until ${esc(s.name)} opens the app.</span>` : '';
+  const cls = me ? ' class="me"' : '';
+  if (s.place === undefined) {
+    const note = s.waiting ? 'Not synced yet' : 'No goals yet';
+    const setup = s.waiting || Sync.person() ? '' : btn('setup', 'Set up', { arg: s.id, aria: `Set up ${s.name}'s goals` });
+    return `<li${cls}><div class="board-row"><span class="board-place"></span><span class="board-who"><span class="board-name">${esc(s.name)}${you}</span><span class="board-meta">${note}</span></span>${setup}</div></li>`;
+  }
+  const pct = P27.pctText(s.completion);
+  const tied = ranked.filter((x) => x.place === s.place).length > 1;
+  const label = [scored ? `${tied ? 'Tied ' : ''}${ordinal(s.place)}` : '', s.name, me ? 'you' : '', `${shortPts(s.earned)} points`,
+    `${s.completed} of ${s.total} done`, `${pct.replace('<', 'under ').replace('%', ' percent')}`, s.bonus.completed ? `${s.bonus.completed} bonus` : ''].filter(Boolean).join(', ');
+  return `<li${cls}><a class="board-row" href="${me ? '#/goals' : `#/compete/${s.id}`}" aria-label="${esc(label)}">
+      <span class="board-place">${scored ? s.place : ''}</span>
+      <span class="board-who"><span class="board-name">${esc(s.name)}${you}</span><span class="board-meta">${s.completed} of ${s.total} done · ${pct}${s.bonus.completed ? ` · ${s.bonus.completed} bonus` : ''}</span>${bar(s.completion, 'thick')}${stale}</span>
+      <span class="board-points${scored && s.place === 1 ? ' leading' : ''}"><strong>${shortPts(s.earned)}</strong><small>pts</small></span></a></li>`;
+}
+
+/* Each person has the same line style on every phone: colour, dash and marker. */
+const LINES = [
+  { color: 'var(--accent)', dash: '', marker: (x, y) => `<circle cx="${x}" cy="${y}" r="3.5"/>` },
+  { color: 'var(--text)', dash: '7 4', marker: (x, y) => `<rect x="${x - 3.5}" y="${y - 3.5}" width="7" height="7"/>` },
+  { color: 'var(--medium)', dash: '2 3', marker: (x, y) => `<path d="M${x} ${y - 4}l4 7.5h-8z"/>` },
+  { color: 'var(--text-muted)', dash: '9 3 2 3', marker: (x, y) => `<path d="M${x} ${y - 4.5}l4.5 4.5-4.5 4.5-4.5-4.5z"/>` },
+];
+const lineStyle = (id) => LINES[P27.PERSON_IDS.indexOf(id)];
+
+function peopleChart(title, series) {
+  const high = Math.max(...series.flatMap((s) => s.monthly.map((v) => v ?? 0)), 1);
+  const x = (i) => 40 + i * 21;
+  const y = (v) => 140 - (v / high) * 124;
+  const grid = [0, high / 2, high].map((v) => `<line class="grid" x1="36" x2="276" y1="${y(v)}" y2="${y(v)}"/><text x="32" y="${y(v) + 4}" text-anchor="end">${esc(barLabel(Math.round(v)))}</text>`).join('');
+  const lines = series.map((s) => {
+    const style = lineStyle(s.id);
+    const at = s.monthly.map((v, i) => (v === null ? null : [x(i), y(v)])).filter(Boolean);
+    return `<g style="color:${style.color}"><polyline class="person-line" points="${at.join(' ')}" stroke-dasharray="${style.dash}" vector-effect="non-scaling-stroke"/>${at.map(([px, py]) => style.marker(px, py)).join('')}</g>`;
+  }).join('');
+  const show = (v) => (v === null ? '' : shortPts(v));
+  const spoken = series.map((s) => `${s.name}: ${s.monthly.map((v, i) => (v === null ? '' : `${MONTHS[i]} ${show(v)}`)).filter(Boolean).join(', ')}`).join('. ');
+  const legend = series.map((s) => {
+    const style = lineStyle(s.id);
+    return `<li><svg width="28" height="10" viewBox="0 0 28 10" aria-hidden="true" style="color:${style.color}"><line class="person-line" x1="0" x2="28" y1="5" y2="5" stroke-dasharray="${style.dash}"/>${style.marker(14, 5)}</svg><span>${esc(s.name)}</span></li>`;
+  }).join('');
+  return `<figure class="chart people-chart"><ul class="people-legend">${legend}</ul>
+    <svg viewBox="0 0 280 170" role="img" aria-label="${esc(`${title}. ${spoken}`)}">${grid}${lines}${[0, 3, 6, 9].map((i) => `<text x="${x(i)}" y="162" text-anchor="middle">${MONTHS[i]}</text>`).join('')}</svg>
+    <details class="data"><summary>View data</summary><table class="people-data"><thead><tr><th scope="col">Month</th>${series.map((s) => `<th scope="col">${esc(s.name)}</th>`).join('')}</tr></thead>
+    <tbody>${MONTHS.map((m, i) => `<tr><th scope="row">${m}</th>${series.map((s) => `<td>${show(s.monthly[i])}</td>`).join('')}</tr>`).join('')}</tbody></table></details></figure>`;
+}
+
+/* One person's figures by difficulty, with bonus goals on their own line. */
+function byDifficulty(s) {
+  const row = (label, done, total, pct, earned) => `<tr><th scope="row">${label}</th><td>${done}/${total}</td><td>${pct}</td><td>${shortPts(earned)}</td></tr>`;
+  return `<div class="by-person"><h3>${esc(s.name)}</h3><table class="compare-table"><thead><tr><td></td><th scope="col">Done</th><th scope="col">%</th><th scope="col">Points</th></tr></thead><tbody>
+    ${P27.DIFFICULTIES.map((d) => row(difficultyTag(d), s.by[d].completed, s.by[d].total, P27.pctText(s.by[d].completion), s.by[d].earned)).join('')}
+    ${s.bonus.total ? row('Bonus', s.bonus.completed, s.bonus.total, '', s.bonus.earned) : ''}</tbody></table><p class="muted">${s.inProgress} in progress</p></div>`;
+}
+
+function renderLeaderboard() {
   const year = P27.yearInfo(today());
   const synced = !!Sync.person();
-  const sides = synced ? Sync.sides() : state.profiles.map((p) => P27.summary(p, points(), today()));
-  const [a, b] = sides;
-  const gap = Math.round(Math.abs(a.earned - b.earned) * 100) / 100;
-  const waiting = sides.find((s) => s.waiting);
-  const leader = gap && !waiting ? (a.earned > b.earned ? a : b) : null;
-  const column = (s) => `<section class="card versus-col${leader === s ? ' leading' : ''}" data-profile="${s.id}">
-      <h2>${esc(s.name)}</h2>
-      ${s.stalePoints ? `<p class="hint">Old point values until ${esc(s.name)} opens the app.</p>` : ''}
-      ${s.total ? `<p class="metric">${shortPts(s.earned)}</p><p class="muted">${s.completed} of ${s.total} done</p>`
-      : s.waiting ? '<p class="muted">Nothing synced yet.</p>'
-        : `<p class="muted">No goals yet</p>${synced ? '' : btn('setup', 'Set up', { arg: s.id, aria: `Set up ${s.name}'s goals` })}`}
-    </section>`;
-  const recent = (s) => `<div><h3>${esc(s.name)}</h3>${s.recent.length ? `<ul class="public">${s.recent.map((r) => `<li>${r.title === null ? `<span class="muted">${icon('lock')} Private goal</span>` : esc(r.title)} <span class="muted">${short(r.date)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>'}</div>`;
-  const cell = (s, text) => `<td>${s.total ? text(s) : ''}</td>`;
-  const row = (label, text) => `<tr><th scope="row">${label}</th>${sides.map((s) => cell(s, text)).join('')}</tr>`;
-  const table = `<table class="compare-table"><thead><tr><td></td>${sides.map((s) => `<th scope="col">${esc(s.name)}</th>`).join('')}</tr></thead><tbody>
-      ${P27.DIFFICULTIES.map((d) => row(difficultyTag(d), (s) => `${s.by[d].completed}/${s.by[d].total} done<br>${P27.pctText(s.by[d].completion)}<br>${P27.pts(s.by[d].earned)} pts`)).join('')}
-      ${row('Points possible', (s) => P27.num(s.possible))}
-      ${row('Of points', (s) => P27.pctText(s.pointsPct))}
-      ${row('Overall', (s) => P27.pctText(s.completion))}
-      ${row('In progress', (s) => s.inProgress)}</tbody></table>`;
-  const at = sides.map((s) => s.at).filter(Boolean).sort()[0];
-  const details = `${table}
-    ${monthsSoFar() ? chartCard('Points at month end', pairChart('Points at each month end', sides.map((s) => ({ name: s.name, values: s.monthly })))) : ''}
+  const all = everyone();
+  const { ranked, unranked } = P27.standings(all);
+  const scored = ranked.some((s) => s.cents > 0);
+  const done = all.flatMap((s) => s.goals.filter((g) => g.status === 'completed' && g.completedOn).map((g) => ({ ...g, name: s.name })))
+    .sort((a, b) => b.completedOn.localeCompare(a.completedOn)).slice(0, 8);
+  const recent = done.length ? `<ul class="public">${done.map((g) => `<li>${g.title === null ? `<span class="muted">${icon('lock')} Private goal</span>` : esc(g.title)} <span class="muted">${esc(g.name)} · ${short(g.completedOn)}</span></li>`).join('')}</ul>` : '<p class="muted">Nothing yet.</p>';
+  const details = `${ranked.length ? group('By difficulty', ranked.map(byDifficulty).join('')) : ''}
+    ${monthsSoFar() && ranked.length ? chartCard('Points at month end', peopleChart('Points at each month end', ranked.slice().sort((a, b) => P27.PERSON_IDS.indexOf(a.id) - P27.PERSON_IDS.indexOf(b.id)))) : ''}
     <p class="hint">Year: ${Math.floor(year.elapsed)}% gone</p>
-    ${at ? `<p class="hint">Updated ${esc(new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</p>` : ''}
+    ${updatedLine(all.map((s) => s.at).filter(Boolean).sort()[0])}
     ${synced ? '' : `<details class="card review-together"${ui.reviewOpen ? ' open' : ''}><summary>Review together</summary>
-      <p class="hint">Optional. Both of you do this together, on this device. It is not remote voting. An agreed percentage replaces the calculated one until the owner changes it. Private goals are not listed.</p>
-      ${sides.map(reviewForm).join('')}</details>`}`;
-  return `${pageHead(`${esc(a.name)} vs ${esc(b.name)}`, { back: `<a class="btn ghost back" href="#/overview" aria-label="Back to Overview">${icon('left')}</a>` })}
-    <section class="card leader"><p class="leader-name">${waiting ? `Waiting for ${esc(waiting.name)} to sync` : leader ? `${esc(leader.name)} leads by ${shortPts(gap)}` : 'Tied'}</p>
-      <p class="muted">${daysLine(year)}</p></section>
-    <div class="versus">${sides.map(column).join('')}</div>
-    ${Sync.on && !synced ? '<p class="hint"><a href="#/settings">Sign in</a> to compare two phones.</p>' : ''}
-    <section class="card"><h2 class="label">Recently done</h2><div class="duo top">${sides.map(recent).join('')}</div></section>
+      <p class="hint">Optional. Do this together, on this device. It is not remote voting. An agreed percentage replaces the calculated one until the owner changes it. Private goals are not listed.</p>
+      ${all.map(reviewForm).join('')}</details>`}`;
+  return `${pageHead('Leaderboard', { back: backTo('#/overview', 'Overview') })}
+    <section class="card leader"><p class="leader-name">${headline(ranked)}</p><p class="muted">${daysLine(year)}</p></section>
+    <section class="card board-card"><ol class="board">${[...ranked, ...unranked].map((s) => boardRow(s, ranked, scored)).join('')}</ol></section>
+    ${Sync.on && !synced ? '<p class="hint"><a href="#/settings">Sign in</a> to see everyone\'s phones.</p>' : ''}
+    <section class="card"><h2 class="label">Recently done</h2>${recent}</section>
     ${photosCard()}
     ${more('compete', details)}`;
+}
+
+/* Another person's goals, read only: only what everyone() says anyone may see. */
+function renderPerson(s) {
+  const head = pageHead(esc(s.name), { back: backTo('#/compete', 'Leaderboard') });
+  if (s.waiting) return `${head}${empty(`${esc(s.name)} hasn't synced yet.`, '<p class="hint">Their goals show up here once they open the app and sign in.</p>')}`;
+  if (!s.total && !s.bonus.total) return `${head}${empty(`${esc(s.name)} has no goals yet.`)}`;
+  const goalItem = (g) => {
+    const finished = g.status === 'completed';
+    const value = finished ? `${icon('check')} Done${g.completedOn ? ` ${short(g.completedOn)}` : ''}`
+      : g.status === 'in_progress' || g.pct > 0 ? `In progress${g.pct > 0 ? ` · ${P27.pctText(g.pct)}` : ''}` : 'Not started';
+    return `<li class="${finished ? 'done' : ''}"><span class="person-title">${esc(g.title)}</span>
+      <span class="person-value">${value}${g.points > 0 ? `<small>${P27.pts(g.points)} pts</small>` : ''}</span>
+      ${!finished && g.pct > 0 && g.pct < 100 ? bar(g.pct, 'thick') : ''}</li>`;
+  };
+  const groups = [...P27.DIFFICULTIES.map((d) => [d, cap(d), (g) => !g.bonus && g.difficulty === d]), ['bonus', 'Bonus', (g) => g.bonus]];
+  // The server never sends another person's private goals, so how many there are comes from the totals.
+  const cards = groups.map(([key, name, match]) => {
+    const totals = key === 'bonus' ? s.bonus : s.by[key];
+    if (!totals.total) return '';
+    const open = !ui.closed[`person-${key}`];
+    const shown = s.goals.filter((g) => match(g) && g.title !== null);
+    const hidden = Math.max(0, totals.total - shown.length);
+    return `<section class="card person-group"><h2>${btn('toggleGroup', `<span>${name} · ${totals.completed} of ${totals.total} done</span>${icon(open ? 'up' : 'down')}`, { arg: `person-${key}`, cls: 'group-head', extra: `aria-expanded="${open}"` })}</h2>
+      ${open ? `${shown.length ? `<ul class="person-goals">${shown.map(goalItem).join('')}</ul>` : ''}${hidden ? `<p class="hint">${icon('lock')} ${plural(hidden, 'private goal')}</p>` : ''}` : ''}</section>`;
+  }).join('');
+  const photos = Photos.of(s.id).slice(0, 4);
+  return `${head}<section class="card person-summary"><p><strong class="person-points">${shortPts(s.earned)}</strong> points</p>
+      <p class="muted">${doneText(s)}</p>${bar(s.completion, 'thick')}<p class="muted">${P27.pctText(s.completion)} complete</p>${updatedLine(s.at)}</section>
+    ${cards}
+    ${photos.length ? `<section class="section"><h2 class="label">Photos</h2><div class="thumbs">${photos.map(thumb).join('')}</div>${btn('photosFor', 'All photos', { arg: s.id, cls: 'secondary wide' })}</section>` : ''}`;
+}
+
+function renderCompete() {
+  const person = ui.person && ui.person !== state.activeProfileId ? everyone().find((s) => s.id === ui.person) : null;
+  return person ? renderPerson(person) : renderLeaderboard();
 }
 
 /* ---------- Goal sheet: update control, detail, edit form and quick update ---------- */
@@ -1492,7 +1604,7 @@ function warning(goal) {
   const tracked = (goal.type === 'milestone' && goal.milestones.length) || (goal.type === 'habit' && goal.checkins.length);
   const text = source === 'carried' ? `Using ${P27.num(pct)}% from your other device, so updates don't count.`
     : !tracked ? '' : source === 'manual' ? `You set ${P27.num(pct)}% by hand, so updates don't count.`
-      : source === 'agreed' ? `You both agreed on ${P27.num(pct)}%, so updates don't count.` : '';
+      : source === 'agreed' ? `Agreed: ${P27.num(pct)}%, so updates don't count.` : '';
   return text ? `<div class="override-note"><p>${text}</p>${btn('clearOverride', 'Count my updates', { id: goal.id })}</div>` : '';
 }
 
@@ -1579,7 +1691,7 @@ function primaryControl(goal) {
     if (isBest(goal)) {
       return `${mainForm('value', goal, `${numberField(`Your best so far (${esc(goal.config.unit)})`, 'value', '')}${saveButton()}`)}<p class="hint">A lower number lowers your bar.</p>`;
     }
-    if (goal.config.target !== null && goal.config.target <= 50) return bigButton('step', '+1', goal, { arg: 1, aria: `Add 1: ${goal.title}` });
+    if (countsByOne(goal)) return bigButton('step', '+1', goal, { arg: 1, aria: `Add 1: ${goal.title}` });
     return mainForm('value', goal, `${numberField('Total now', 'value', '')}${saveButton()}`);
   }
   if (template === 'body') {
@@ -1722,6 +1834,15 @@ function entryForm(goal, list, e) {
   return moreForm('value', goal, `<div class="duo">${numberField(template === 'loan' ? 'Remaining balance' : P27.isDollars(goal) ? 'Amount' : 'Value', 'value', e.value)}${oldDayField(e.date)}</div>`, { entry: e });
 }
 
+/* Not started, In progress or Completed, for every type. */
+function statusControl(goal) {
+  if (goal.archived || viewing()) return '';
+  const logged = P27.hasProgress({ ...goal, status: 'not_started' });
+  return `<div class="segmented" role="group" aria-label="Status">${[['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
+    .map(([v, t]) => btn('setStatus', t, { id: goal.id, arg: v, cls: 'segment', extra: `aria-pressed="${goal.status === v}"` })).join('')}</div>
+    ${logged ? '<p class="hint">Changing status keeps what you logged.</p>' : ''}`;
+}
+
 /* Everything a goal type offers beyond its one main control. */
 function typeExtras(goal) {
   const template = P27.templateOf(goal);
@@ -1735,10 +1856,7 @@ function typeExtras(goal) {
   const stepButton = (by, label, extra = '') => btn('step', label, { id: goal.id, arg: by, aria: by < 0 ? 'Subtract 1' : 'Add 1', disabled: by < 0 && value < 1, extra });
   const setTotal = () => moreForm('value', goal, numberField('Set total', 'value', ''), { slot: 'total' });
   let body = '';
-  if (goal.type === 'completion') {
-    body = `<div class="segmented" role="group" aria-label="Status">${[['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
-      .map(([v, t]) => btn('setStatus', t, { id: goal.id, arg: v, cls: 'segment', extra: `aria-pressed="${goal.status === v}"` })).join('')}</div>`;
-  } else if (goal.type === 'habit' || template === 'practice') {
+  if (goal.type === 'habit' || template === 'practice') {
     body = habitExtras(goal);
   } else if (template === 'money') {
     const { netStart, netCurrent, manual } = goal.money;
@@ -1780,7 +1898,7 @@ function typeExtras(goal) {
     body = `<div class="buttons">${stepButton(-1, '−1')}${stepButton(1, '+1')}</div>
       ${moreForm('value', goal, `<div class="duo">${field('Month', 'month', today().slice(0, 7), { type: 'month', max: today().slice(0, 7) })}${numberField('Total golfers', 'value', '')}</div>`, { label: 'Log month' })}`;
   } else if (goal.type === 'numerical' && !P27.isDollars(goal)) {
-    const small = goal.config.target !== null && goal.config.target <= 50;
+    const small = countsByOne(goal);
     body = small ? `<div class="buttons">${stepButton(-1, '−1')}</div>${setTotal()}` : `<div class="buttons">${stepButton(-1, '−1')}${stepButton(1, '+1')}</div>`;
   }
   return main + body;
@@ -1870,7 +1988,7 @@ function detailsList(goal) {
   else if (template === 'golf') target = c.target === null ? '' : `Average below ${c.target}`;
   else if (goal.type === 'performance') { const text = P27.targetText(c, c.unit); target = text === 'Not set' ? '' : text; }
   const facts = [['Target', target], ['Tracking', TRACKING[goal.type]], ['Start date', goal.startDate && P27.formatDay(goal.startDate)], ['Deadline', goal.deadline && P27.formatDay(goal.deadline)],
-    ['Completed', goal.status === 'completed' && P27.formatDay(goal.completedAt)], ['Category', goal.category], ['Difficulty', cap(goal.difficulty)]].filter(([, v]) => v);
+    ['Completed', goal.status === 'completed' && P27.formatDay(goal.completedAt)], ['Category', goal.category], ['Difficulty', P27.isBonus(goal) ? '' : cap(goal.difficulty)]].filter(([, v]) => v);
   return `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${goal.description ? `<p class="description">${esc(goal.description)}</p>` : ''}`;
 }
 
@@ -1891,9 +2009,10 @@ function detailView(goal) {
   const done = goal.status === 'completed';
   const reached = P27.progress(goal, today()).reached;
   const late = !done && goal.deadline && goal.deadline < today();
-  const flags = [goal.isPrivate ? `<p class="flag">${icon('lock')} Private</p>` : '', late ? `<p class="flag overdue">Late: due ${short(goal.deadline)}</p>` : '', goal.health ? '<p class="flag">Not medical advice.</p>' : ''].join('');
+  const flags = [bonusFlag(goal), goal.isPrivate ? `<p class="flag">${icon('lock')} Private</p>` : '', late ? `<p class="flag overdue">Late: due ${short(goal.deadline)}</p>` : '', goal.health ? '<p class="flag">Not medical advice.</p>' : ''].join('');
   const steps = goal.type === 'milestone' && !goal.milestones.length ? '' : stepsBlock(goal);
-  const body = `${group(done || goal.type !== 'completion' ? 'Update' : 'Status', typeExtras(goal))}
+  const body = `${group('Status', statusControl(goal))}
+    ${group('Update', typeExtras(goal))}
     ${group('Steps', steps)}
     ${group('History', historyBlock(goal))}
     ${group('Notes', `<label class="sr-only" for="notes">Personal notes</label><textarea id="notes" rows="4" maxlength="20000" data-change="notes" data-id="${esc(goal.id)}" data-original="${esc(goal.notes)}" placeholder="Personal notes">${esc(goal.notes)}</textarea><p class="hint" id="notes-status" role="status"></p>`)}
@@ -1920,6 +2039,12 @@ function editView(goal) {
   const isNew = !goal;
   const g = goal || P27.newGoal();
   const c = g.config;
+  const kind = isNew ? P27.addKind(profile()) : P27.isBonus(g) ? 'bonus' : 'regular';
+  if (kind === 'full') {
+    return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">No room for more</h2><div class="sheet-tools">${btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div></header>
+      <div class="sheet-body"><p>You have ${P27.REGULAR_LIMIT} goals and all ${P27.MAX_BONUS} bonus goals. Archive one to add another.</p>${btn('close', 'Close', { cls: 'secondary wide' })}</div>`;
+  }
+  const bonus = kind === 'bonus';
   const show = (when, body) => `<div data-show="${when}">${body}</div>`;
   const categories = [...new Set(profile().goals.map((x) => x.category).filter(Boolean))].sort();
   const check = (label, name, on) => `<label class="checkbox"><input type="checkbox" name="${name}"${on ? ' checked' : ''}> ${label}</label>`;
@@ -1939,11 +2064,12 @@ function editView(goal) {
       <div class="duo">${field('Start date', 'startDate', g.startDate, { type: 'date' })}${field('Deadline', 'deadline', g.deadline, { type: 'date' })}</div>
       ${g.status === 'completed' ? field('Completion date', 'completedAt', g.completedAt, { type: 'date', max: today() }) : ''}
       ${check('Health goal', 'health', g.health)}`;
-  return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">${isNew ? 'New goal' : 'Edit goal'}</h2><div class="sheet-tools">${btn('cancelEdit', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div></header>
+  return `<header class="sheet-head"><h2 id="sheet-title" tabindex="-1">${!isNew ? 'Edit goal' : bonus ? 'New bonus goal' : 'New goal'}</h2><div class="sheet-tools">${btn('cancelEdit', icon('x'), { cls: 'icon-btn', aria: 'Close' })}</div></header>
     <form data-form="edit" data-id="${isNew ? '' : esc(g.id)}" data-template="${esc(g.template)}" data-updated="${esc(g.updatedAt || '')}" class="sheet-form" novalidate>
     <div class="sheet-body">
+      ${bonus && isNew ? `<p class="hint">Worth ${shortPts(points().easy)} points. Doesn't change your percentage. ${P27.liveBonus(profile().goals).length} of ${P27.MAX_BONUS} used.</p>` : ''}
       ${field('Goal name', 'title', g.title, { maxlength: 200, required: true })}
-      ${selectField('Difficulty', 'difficulty', g.difficulty, P27.DIFFICULTIES.map((d) => [d, cap(d)]))}
+      ${bonus ? '<input type="hidden" name="difficulty" value="easy">' : selectField('Difficulty', 'difficulty', g.difficulty, P27.DIFFICULTIES.map((d) => [d, cap(d)]))}
       ${selectField('Track it by', 'type', g.type, Object.entries(TRACKING), { 'data-change': 'editType' })}
       ${isNew ? '' : '<p class="hint">Your history is kept.</p>'}
       ${show('tpl:loan', numberField('Starting balance', 'loanStart', c.baseline))}
@@ -1953,10 +2079,10 @@ function editView(goal) {
       ${show('tpl:body', `<div class="duo">${target('weight', 'Weight (lb)')}${target('fat', 'Body fat (%)')}</div>`)}
       ${show('tpl:none-performance', `<div class="duo">${selectField('Direction', 'direction', c.direction, [['higher', 'Higher is better'], ['lower', 'Lower is better'], ['atmost', 'At most'], ['exact', 'Exact value'], ['range', 'Target range']], { 'data-change': 'editType' })}<div data-range="no">${numberField('Target', 'perfTarget', g.type === 'performance' ? c.target : null)}</div></div>
         <div class="duo" data-range="yes">${numberField('Range minimum', 'min', c.min)}${numberField('Range maximum', 'max', c.max)}</div>`)}
-      ${check(`Hide this goal's name from ${esc(otherName())}`, 'isPrivate', g.isPrivate)}
+      ${check("Hide this goal's name from others", 'isPrivate', g.isPrivate)}
       ${more('edit', extra)}
     </div>
-    <footer class="sheet-foot">${btn('cancelEdit', 'Cancel', { cls: 'ghost' })}<button class="btn primary">${isNew ? 'Add goal' : 'Save'}</button></footer></form>`;
+    <footer class="sheet-foot">${btn('cancelEdit', 'Cancel', { cls: 'ghost' })}<button class="btn primary">${!isNew ? 'Save' : bonus ? 'Add bonus goal' : 'Add goal'}</button></footer></form>`;
 }
 
 function syncEditFields() {
@@ -1994,7 +2120,7 @@ function quickView() {
   const close = btn('close', icon('x'), { cls: 'icon-btn', aria: 'Close' });
   if (goal) {
     const done = goal.status === 'completed';
-    return `<header class="sheet-head"><div class="sheet-tags">${btn('quickBack', `${icon('left')} Back`, { cls: 'ghost' })}</div><div class="sheet-tools">${close}</div><h2 id="sheet-title" tabindex="-1">${esc(goal.title)}</h2>${goal.health ? '<p class="flag">Not medical advice.</p>' : ''}</header>
+    return `<header class="sheet-head"><div class="sheet-tags">${btn('quickBack', `${icon('left')} Back`, { cls: 'ghost' })}</div><div class="sheet-tools">${close}</div><h2 id="sheet-title" tabindex="-1">${esc(goal.title)}</h2>${bonusFlag(goal)}${goal.health ? '<p class="flag">Not medical advice.</p>' : ''}</header>
       <div class="sheet-body">${updateArea(goal)}${done ? `<p>${icon('check')} Done ${short(goal.completedAt)}</p>` : ''}</div>
       <footer class="sheet-foot"><a class="btn secondary wide" href="#/goal/${esc(goal.id)}">Open goal</a></footer>`;
   }
@@ -2053,7 +2179,7 @@ function render() {
   const key = focusKey(document.activeElement);
   const inSheet = sheet.contains(document.activeElement);
   const screen = { overview: renderOverview, goals: renderGoals, activity: renderActivity, settings: renderSettings, compete: renderCompete, photos: renderPhotos }[ui.page];
-  const screenKey = [ui.page, state.activeProfileId, Sync.person(), Sync.on && Sync.meta().mode].join('|');
+  const screenKey = [ui.page, ui.person, state.activeProfileId, Sync.person(), Sync.on && Sync.meta().mode].join('|');
   const restore = screenKey === viewKey ? keepDrafts(view) : null;
   view.innerHTML = screen();
   restore?.();
@@ -2183,11 +2309,25 @@ function parseBackup(contents) {
   if (!Number.isInteger(data.schemaVersion)) throw new Error('The backup has no data version.');
   if (data.schemaVersion > P27.SCHEMA_VERSION) throw new Error('This backup is from a newer version of the app.');
   const { exportedAt, only, ...rest } = data;
-  if (only !== undefined && only !== 'p1' && only !== 'p2') throw new Error('This backup names a profile that does not exist.');
+  if (only !== undefined && !P27.PERSON_IDS.includes(only)) throw new Error('This backup names a profile that does not exist.');
+  // Who the file actually holds, noted before an older two-person file is upgraded to four.
+  const had = Array.isArray(rest.profiles) ? rest.profiles.map((p) => p?.id) : [];
   const upgraded = P27.migrate(rest);
   const problem = P27.validate(upgraded);
   if (problem) throw new Error(`Invalid backup. ${problem}`);
-  return { data: upgraded, only: only || null, exportedAt: typeof exportedAt === 'string' && !Number.isNaN(Date.parse(exportedAt)) ? new Date(exportedAt) : null };
+  return { data: upgraded, had, only: only || null, exportedAt: typeof exportedAt === 'string' && !Number.isNaN(Date.parse(exportedAt)) ? new Date(exportedAt) : null };
+}
+
+/* The profiles a backup may replace. A whole backup replaces only the people it holds. An empty profile
+   (an older file, or someone else's device) never takes the place of goals, and while signed in it
+   replaces nothing, because the change would sync. */
+function restorable(backup) {
+  const me = Sync.person();
+  const target = me || backup.only;
+  const found = backup.data.profiles.filter((p) => (target ? p.id === target : true) && backup.had.includes(p.id)
+    && (p.goals.length > 0 || (!me && !state.profiles.find((x) => x.id === p.id).goals.length)));
+  // A file with no goals to give is not restored over a device that has some.
+  return found.some((p) => p.goals.length) || !state.profiles.some((p) => p.goals.length) ? found : [];
 }
 
 async function importFile(input) {
@@ -2202,6 +2342,10 @@ async function importFile(input) {
     if (file.size > 20e6) throw new Error('This file is too large to be a backup.');
     backup = parseBackup(await file.text());
     if (Sync.person() && backup.only && backup.only !== Sync.person()) throw new Error(`This file holds only ${nameOf(backup.only)}'s profile, and you are signed in as ${profile().name}.`);
+    if (!restorable(backup).length) {
+      const id = Sync.person() || backup.only;
+      throw new Error(id ? `This file has no goals for ${state.profiles.find((p) => p.id === id).name}.` : 'This file has no goals to restore.');
+    }
     ui.importError = '';
   } catch (error) {
     ui.importError = `${error.message} Your data was not changed.`;
@@ -2211,16 +2355,19 @@ async function importFile(input) {
   render();
   // Signed in, or a one-person file: replace that profile only.
   const target = Sync.person() || backup.only;
-  const incoming = target ? backup.data.profiles.filter((p) => p.id === target) : backup.data.profiles;
+  const incoming = restorable(backup);
+  const stay = target ? [] : state.profiles.filter((p) => p.goals.length && !incoming.some((x) => x.id === p.id)).map((p) => p.name);
+  const replaced = target ? [] : state.profiles.filter((p) => incoming.some((x) => x.id === p.id)).map((p) => p.name);
+  const staying = stay.length ? ` ${stay.join(', ')}: not in this file, so nothing of theirs changes.` : '';
   const goals = incoming.reduce((n, p) => n + p.goals.length, 0);
   const when = backup.exportedAt ? `, exported ${P27.formatDay(P27.localDay(backup.exportedAt))}` : '';
   const owner = target && state.profiles.find((p) => p.id === target).name;
   for (;;) {
     const answer = await ask({
-      title: target ? `Replace ${owner}'s profile?` : 'Replace all data?',
+      title: target ? `Replace ${owner}'s profile?` : stay.length ? `Replace data for ${replaced.join(', ')}?` : 'Replace all data?',
       body: target
         ? `${plural(goals, 'goal')}${when}. This replaces ${owner}'s profile only.${Sync.person() ? ' The synced copy changes to match.' : ''}`
-        : `${plural(incoming.length, 'profile')}, ${plural(goals, 'goal')}${when}. This replaces current data.`,
+        : `${plural(incoming.length, 'profile')}, ${plural(goals, 'goal')}${when}. ${stay.length ? `This replaces the data for ${replaced.join(', ')}.` : 'This replaces current data.'}${staying}`,
       buttons: [{ label: 'Export current first', value: 'export' }, { label: 'Cancel', value: '' }, { label: 'Replace data', value: 'ok', cls: 'danger-fill' }],
     });
     if (answer === 'export') { await exportData(); continue; }
@@ -2234,7 +2381,7 @@ async function importFile(input) {
       return current.steps.day === today() ? { ...result.profile, steps: current.steps } : result.profile;
     };
     const next = !target
-      ? { ...backup.data, profiles: backup.data.profiles.map(safe) }
+      ? { ...backup.data, profiles: state.profiles.map((p) => { const found = incoming.find((x) => x.id === p.id); return found ? safe(found) : p; }) }
       : { ...state, activeProfileId: target, profiles: state.profiles.map((p) => (p.id === target ? safe(incoming[0]) : p)) };
     if (answer === 'ok' && commit(() => { state = next; })) {
       render();
@@ -2399,7 +2546,10 @@ const ACTIONS = {
     change(el.dataset.id, (g) => { g.archived = true; }, 'Archived. It no longer counts toward goals or points.');
     closeSheet();
   },
-  restore: (el) => change(el.dataset.id, (g) => { g.archived = false; }, 'Restored'),
+  restore: (el) => {
+    if (P27.isBonus(findGoal(el.dataset.id)) && P27.liveBonus(profile().goals).length >= P27.MAX_BONUS) toast(BONUS_FULL);
+    else change(el.dataset.id, (g) => { g.archived = false; }, 'Restored');
+  },
   deleteGoal: async (el) => {
     const goal = findGoal(el.dataset.id);
     const answer = await ask({ title: 'Delete permanently?', body: `"${goal.title}" and its history and photos will be removed. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
@@ -2442,7 +2592,7 @@ const ACTIONS = {
     if (handSet(goal) === pct) return;
     const c = P27.completion(goal);
     if (c.source === 'agreed') {
-      const answer = await ask({ title: 'Replace the agreed percentage?', body: `You both agreed on ${P27.num(c.pct)}%. This puts your own choice in its place.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Replace it', value: 'ok', cls: 'primary' }] });
+      const answer = await ask({ title: 'Replace the agreed percentage?', body: `Agreed: ${P27.num(c.pct)}%. This puts your own choice in its place.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Replace it', value: 'ok', cls: 'primary' }] });
       if (answer !== 'ok') return;
     }
     setOverride(profile(), goal.id, pct, false, pct === null ? 'How far along: Not set' : `How far along: ${levelName(pct)} (${pct}%)`);
@@ -2495,7 +2645,7 @@ const ACTIONS = {
   openReview: (el) => { ui.reviewMonth = el.dataset.arg; render(); $('form[data-form="review"]', view).scrollIntoView(); },
   resetPoints: (el) => {
     const form = el.closest('form');
-    if (!form.elements.agree.checked) return fieldError(form, 'agree', 'Tick this box first. Point values need both of you.');
+    if (!form.elements.agree.checked) return fieldError(form, 'agree', 'Tick this box first. Point values need everyone.');
     if (commit((s) => { s.settings.points = { ...P27.DEFAULT_POINTS }; })) report(`Points reset to ${defaultPointsText}`);
     form.reset();
     render();
@@ -2516,6 +2666,7 @@ const ACTIONS = {
   photosOf: (el) => { ui.photosOf = el.dataset.arg; ui.collageOpen = false; render(); },
   photosPage: (el) => { ui.photosPage = el.dataset.arg; ui.collageOpen = false; render(); },
   openCollage: (el, event) => { event.preventDefault(); ui.photosPage = el.dataset.arg; location.hash = '#/photos'; },
+  photosFor: (el) => { ui.photosOf = el.dataset.arg; ui.photosPage = null; location.hash = '#/photos'; },
   collageOpen: () => { ui.collageOpen = !ui.collageOpen; render(); },
   saveCollage: () => { if (shownCollage) saveFile(shownCollage.name, shownCollage.blob, 'image/jpeg'); },
   savePhoto: (el) => { if (openPhoto?.id === el.dataset.arg) saveFile(`2027-photo-${Photos.get(openPhoto.id).day}.jpg`, openPhoto.blob, 'image/jpeg'); },
@@ -2526,7 +2677,7 @@ const ACTIONS = {
     toast(out ? 'Left out of collages' : 'Back in collages');
   },
   deletePhoto: async (el) => {
-    const answer = await ask({ title: 'Delete this photo?', body: `It will be removed from the app${Sync.person() ? ' on both phones' : ''}. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
+    const answer = await ask({ title: 'Delete this photo?', body: `It will be removed from the app${Sync.person() ? ' for everyone' : ''}. This cannot be undone.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Delete', value: 'ok', cls: 'danger-fill' }] });
     if (answer !== 'ok') return;
     await Photos.remove([el.dataset.arg]);
     ui.photo = null;
@@ -2542,7 +2693,7 @@ const ACTIONS = {
   reset: async () => {
     for (;;) {
       const online = Sync.person() ? ' You will be signed out. The synced copy stays online.' : '';
-      const answer = await ask({ title: 'Reset all data?', body: `Both profiles, all progress, notes and photos on this device will be erased. This cannot be undone.${online}`, requireText: 'RESET', buttons: [{ label: 'Export first', value: 'export' }, { label: 'Cancel', value: '' }, { label: 'Reset all data', value: 'ok', cls: 'danger-fill', needsText: true }] });
+      const answer = await ask({ title: 'Reset all data?', body: `All profiles, all progress, notes and photos on this device will be erased. This cannot be undone.${online}`, requireText: 'RESET', buttons: [{ label: 'Export first', value: 'export' }, { label: 'Cancel', value: '' }, { label: 'Reset all data', value: 'ok', cls: 'danger-fill', needsText: true }] });
       if (answer === 'export') { await exportData(); continue; }
       if (answer !== 'ok') return;
       await Sync.forget(); // first, so the empty data is never uploaded
@@ -2791,7 +2942,7 @@ const FORMS = {
     else {
       const worth = P27.goalPoints(goal, points());
       const { source } = P27.completion(goal);
-      const whose = source === 'agreed' ? `You both agreed on ${P27.num(level)}%. Counting steps replaces it. `
+      const whose = source === 'agreed' ? `Agreed: ${P27.num(level)}%. Counting steps replaces it. `
         : source === 'carried' ? `${P27.num(level)}% came from your other phone. Counting steps replaces it. ` : '';
       ask({ title: 'Count steps instead?', body: `${whose}Your bar will go from ${P27.num(level)}% (${shortPts(worth)} points) to 0%, then grow as you tick steps. Your small wins stay.`,
         buttons: [{ label: `Keep ${levelName(level).toLowerCase()}`, value: '' }, { label: 'Add step and count steps', value: 'ok', cls: 'primary' }] })
@@ -2829,7 +2980,7 @@ const FORMS = {
     render();
   },
   points: (form) => {
-    if (!form.elements.agree.checked) return fieldError(form, 'agree', 'Tick this box first. Point values need both of you.');
+    if (!form.elements.agree.checked) return fieldError(form, 'agree', 'Tick this box first. Point values need everyone.');
     const next = {};
     for (const d of P27.DIFFICULTIES) {
       next[d] = readNumber(form, d, { required: true, max: P27.MAX_POINTS, whole: true });
@@ -2941,7 +3092,7 @@ function saveGoal(form) {
     if (!completedAt) return false;
   }
   const fields = {
-    title, description: f.description.value.trim(), difficulty: f.difficulty.value, category: f.category.value.trim(), type, config,
+    title, description: f.description.value.trim(), difficulty: existing && P27.isBonus(existing) ? 'easy' : f.difficulty.value, category: f.category.value.trim(), type, config,
     startDate: f.startDate.value, deadline: f.deadline.value, health: f.health.checked,
     // An untouched box keeps the goal's current setting, which may have changed since the form opened.
     isPrivate: existing && f.isPrivate.checked === f.isPrivate.defaultChecked ? existing.isPrivate : f.isPrivate.checked,
@@ -2957,12 +3108,14 @@ function saveGoal(form) {
     ui.editing = false;
     render();
   } else {
-    const goal = P27.newGoal(fields);
+    const kind = P27.addKind(profile()); // checked again now: another tab may have added one
+    if (kind === 'full') return fieldError(form, 'title', `${BONUS_FULL} Archive one first.`);
+    const goal = P27.newGoal(kind === 'bonus' ? { ...fields, id: P27.newId('bonus'), difficulty: 'easy' } : fields);
     goal.updatedAt = now();
     if (!commit(() => { profile().goals.push(goal); })) return false;
     ui.dirty = false;
     location.replace(`#/goal/${goal.id}`);
-    report('Goal added');
+    report(kind === 'bonus' ? 'Bonus goal added' : 'Goal added');
   }
   return false;
 }
@@ -3099,6 +3252,7 @@ async function route() {
   currentHash = hash;
   const [, page, goalId] = hash.split('/');
   const wasPage = ui.page;
+  const wasPerson = ui.person;
   ui.quick = null;
   ui.photo = null;
   ui.entryId = null;
@@ -3118,6 +3272,15 @@ async function route() {
   } else {
     ui.goalId = null;
     ui.page = PAGES.includes(page) ? page : 'overview';
+    ui.person = null;
+    if (ui.page === 'compete' && goalId) {
+      // My own goals live on Goals; an unknown id is just the leaderboard.
+      if (goalId === state.activeProfileId) { location.replace('#/goals'); return; }
+      if (!P27.PERSON_IDS.includes(goalId)) { location.replace('#/compete'); return; }
+      ui.person = goalId;
+      if (goalId !== wasPerson) Object.keys(ui.closed).filter((k) => k.startsWith('person-')).forEach((k) => delete ui.closed[k]);
+      if (!wasPerson && wasPage === 'compete') ui.boardFrom = { id: goalId, scroll: window.scrollY };
+    }
     ui.more.goal = ui.more.ideas = ui.more.edit = ui.more.starts = ui.more.level = false;
     ui.allWins = false;
     ui.breakUp = null;
@@ -3135,9 +3298,11 @@ async function route() {
     ui.passwordNote = '';
   }
   render();
-  if (!ui.goalId && ui.page !== wasPage) {
-    window.scrollTo(0, 0);
-    $('h1', view)?.focus({ preventScroll: true });
+  if (!ui.goalId && (ui.page !== wasPage || ui.person !== wasPerson)) {
+    // Coming back from a person, return to the row that opened them.
+    const from = ui.page === 'compete' && !ui.person && wasPerson && ui.boardFrom?.id === wasPerson ? ui.boardFrom : null;
+    window.scrollTo(0, from ? from.scroll : 0);
+    ((from && $(`a[href="#/compete/${from.id}"]`, view)) || $('h1', view))?.focus({ preventScroll: true });
   }
   showFocus();
 }
