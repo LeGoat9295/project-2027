@@ -438,12 +438,13 @@ const P27 = (() => {
   /* Never used: nothing has been added to this profile. */
   const untouched = (profile) => !profile.goals.length && !profile.activity.length && !Object.keys(profile.reviews).length;
 
-  /* Anything recorded that a copy from the server must not replace. */
-  const hasProgress = (g) => g.status !== 'not_started'
+  /* Anything recorded that a copy from the server must not replace. Being "In progress" alone
+     is not a record: a small win or an undone tick leaves that, with no percentage behind it. */
+  const hasProgress = (g) => g.status === 'completed'
     || [g.log, g.checkins, g.measurements, g.rounds, g.income, g.money.history].some((list) => list.length > 0)
     || g.milestones.some((m) => m.done)
     || g.money.manual !== null || g.money.netCurrent !== null
-    || g.overrides.some((o) => o.pct !== null);
+    || (latest(g.overrides)?.pct ?? null) !== null; // a value set and later cleared is not a record
 
   const share = (v) => (Number.isFinite(Number(v)) ? clamp(Number(v)) : 0);
 
@@ -451,7 +452,8 @@ const P27 = (() => {
 
   /* Combine this device's profile with the synced rows, for a device taking over.
      Goals with recorded progress stay as they are. Others take the synced status,
-     with the percentage carried as a dated value. Missing goals are added.
+     with the percentage carried as a dated value; "In progress" here is never turned
+     back into "Not started". Missing goals are added.
      Either way, a goal private on either side stays private. */
   function mergeSynced(profile, rows, starters, day) {
     const local = new Map(profile.goals.map((g) => [g.id, g]));
@@ -471,7 +473,7 @@ const P27 = (() => {
         difficulty: DIFFICULTIES.includes(row.difficulty) ? row.difficulty : goal.difficulty,
         isPrivate: !!row.private || !!mine?.isPrivate,
         archived: !!row.archived,
-        status: done ? 'completed' : row.status === 'in_progress' ? 'in_progress' : 'not_started',
+        status: done ? 'completed' : row.status === 'in_progress' || mine?.status === 'in_progress' ? 'in_progress' : 'not_started',
         completedAt: done ? row.completedOn : null,
       });
       const pct = share(row.pct);
