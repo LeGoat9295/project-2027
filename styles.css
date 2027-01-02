@@ -139,6 +139,8 @@ form.card > * + * { margin-top: 0; }
 .tile small { display: block; color: var(--text-muted); font-size: .75rem; }
 @media (max-width: 339px) { .tiles { gap: 6px; } .tile { padding: 6px; gap: 6px; font-size: .8125rem; } }
 @media (max-width: 299px) { .tiles { grid-template-columns: minmax(0, 1fr); } }
+.now-and-then { margin-block: 12px; }
+.now-and-then .label { margin-bottom: 8px; }
 .steps-card { padding-bottom: 8px; }
 .pins { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .pins > .row { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 0 12px; }
@@ -381,6 +383,21 @@ dialog::backdrop { background: var(--scrim); }
 .note-ok { color: var(--accent); }
 .sheet-foot .note-ok { flex-basis: 100%; text-align: center; }
 .done-on { margin-right: auto; }
+.finish-note { flex-basis: 100%; text-align: center; }
+
+/* How a goal counts */
+.kind-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; font-size: var(--fs-sm); color: var(--text-muted); }
+.kind-line + .kind-line { margin-top: 4px; }
+.kind-line span { min-width: 0; overflow-wrap: anywhere; }
+.kind-line .btn { flex: none; }
+.kind-line .btn.link { justify-content: flex-end; }
+.kind-panel > * + * { margin-top: 12px; }
+.stepper { display: flex; align-items: flex-end; gap: 8px; }
+.stepper .field { flex: 1; min-width: 0; }
+.stepper input { text-align: center; }
+.stepper .btn { flex: none; }
+.how-far > * + * { margin-top: 8px; }
+.how-far em { font-style: normal; text-transform: none; letter-spacing: 0; }
 
 /* "More" */
 .more > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 44px; border-top: 1px solid var(--border); cursor: pointer; font-weight: 500; list-style: none; }

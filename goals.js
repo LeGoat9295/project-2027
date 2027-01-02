@@ -3,7 +3,7 @@
 'use strict';
 
 const P27 = (() => {
-  const SCHEMA_VERSION = 6;
+  const SCHEMA_VERSION = 7;
   const APP_ID = 'project-2027';
   const YEAR_START = '2027-01-01';
   const YEAR_END = '2027-12-31';
@@ -12,6 +12,9 @@ const P27 = (() => {
   const STATUSES = ['not_started', 'in_progress', 'completed'];
   const DIRECTIONS = ['lower', 'higher', 'atmost', 'exact', 'range'];
   const DEFAULT_POINTS = { easy: 30, medium: 50, hard: 100 };
+  /* A "now and then" habit has no number to reach. Each day done adds `perDay` percent, up to `cap`
+     while the year is running; from Dec 31, `fullDays` or more days make it 100. */
+  const NOW_AND_THEN = { perDay: 10, cap: 90, fullDays: 3 };
   // The people in the competition, in order. The database uses the same ids.
   const PEOPLE = [{ id: 'p1', name: 'Parker' }, { id: 'p2', name: 'Chloe' }, { id: 'p3', name: 'Mom' }, { id: 'p4', name: 'Dad' }];
   const PERSON_IDS = PEOPLE.map((p) => p.id);
@@ -61,6 +64,8 @@ const P27 = (() => {
   let idCounter = 0;
   const newId = (prefix) => `${prefix}_${Date.now().toString(36)}${(idCounter++).toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
+  const DEFAULT_PER_YEAR = 6; // a "few times this year" habit
+
   const metricConfig = (target = null, tolerance = null) => ({ target, tolerance, baseline: null });
 
   function newGoal(fields = {}) {
@@ -72,7 +77,7 @@ const P27 = (() => {
       createdAt: new Date().toISOString(), updatedAt: null,
       config: {
         unit: '', target: null, target2: null, direction: 'higher', baseline: null, tolerance: null, min: null, max: null,
-        frequency: 'daily', perWeek: 1, definition: '', weight: metricConfig(), fat: metricConfig(), ...config,
+        frequency: 'daily', perWeek: 1, perYear: DEFAULT_PER_YEAR, definition: '', weight: metricConfig(), fat: metricConfig(), ...config,
       },
       log: [], checkins: [], measurements: [], rounds: [], income: [],
       money: { manual: null, netStart: null, netCurrent: null, history: [] },
@@ -83,7 +88,44 @@ const P27 = (() => {
   }
 
   const noSteps = () => ({ day: '', items: [], goals: [], ideas: [] });
-  const newProfile = (id, name, goals) => ({ id, name, goals, activity: [], reviews: {}, steps: noSteps() });
+  const newProfile = (id, name, goals) => ({ id, name, goals, activity: [], reviews: {}, steps: noSteps(), corrected: [] });
+  /* For a goal from an older source (server starters), which lacks newer settings. */
+  /* Starter goals the owner gave a new kind, by person and id: the type and frequency each started as.
+     The first person's E04 became 24 times a year; the others here became "now and then". */
+  const STARTED_AS = {
+    [PERSON_IDS[0]]: { E04: ['habit', 'weekly'], M10: ['habit', 'weekly'], M07: ['milestone', 'daily'] },
+    [PERSON_IDS[1]]: { C_E02: ['habit', 'weekly'], C_E03: ['habit', 'daily'], C_M08: ['habit', 'weekly'], C_M03: ['milestone', 'daily'] },
+    [PERSON_IDS[2]]: { MOM_E04: ['habit', 'daily'], MOM_E08: ['habit', 'weekly'], MOM_E10: ['habit', 'weekly'], MOM_M10: ['milestone', 'daily'], MOM_M04: ['milestone', 'daily'] },
+    [PERSON_IDS[3]]: { DAD_E05: ['habit', 'daily'], DAD_E03: ['milestone', 'daily'], DAD_E09: ['milestone', 'daily'], DAD_E10: ['habit', 'daily'] },
+  };
+  /* Applied only while a goal is still the kind it started as, and only to older data or a server
+     starter, so a later change stays. A project is left alone once it holds steps, a percentage or a
+     completion (on this device, or in the synced row a takeover brings). */
+  function retune(personId, goal, row) {
+    const goals = Object.hasOwn(STARTED_AS, personId) ? STARTED_AS[personId] : {};
+    if (!Object.hasOwn(goals, goal.id)) return;
+    const [type, frequency] = goals[goal.id];
+    const c = goal.config;
+    if (goal.type !== type || goal.template !== '' || c.frequency !== frequency || c.perWeek !== 1) return;
+    if (goal.id === 'E04') {
+      c.frequency = 'yearly';
+      c.perYear = 24;
+      return;
+    }
+    if (type === 'milestone') {
+      if (goal.status === 'completed' || goal.milestones?.length || (latest(goal.overrides || [])?.pct ?? null) !== null) return;
+      if (row && (row.status === 'completed' || Number(row.pct) > 0)) return;
+      goal.type = 'habit';
+    }
+    c.frequency = 'occasional';
+  }
+  /* For a goal from an older source (server starters), which lacks newer settings. `personId` is given
+     only for a starter. */
+  const upgradeGoal = (goal, personId, row) => {
+    const next = { ...goal, config: { perYear: DEFAULT_PER_YEAR, ...goal.config } };
+    retune(personId, next, row);
+    return next;
+  };
 
   const freshState = () => ({
     app: APP_ID,
@@ -184,7 +226,8 @@ const P27 = (() => {
 
   /* Habit periods are days (daily) or Monday-to-Sunday weeks (weekly), counted from
      Jan 1 2027 (or a later start date) through today. An unfinished day or week is
-     only counted once it is met, so it never breaks a streak. */
+     only counted once it is met, so it never breaks a streak. A yearly habit ("a few
+     times this year") has no periods: only its count of days checked off. */
   function habitStats(goal, today) {
     const start = goal.startDate > YEAR_START ? goal.startDate : YEAR_START;
     const end = today > YEAR_END ? YEAR_END : today;
@@ -208,6 +251,12 @@ const P27 = (() => {
     stats.weekCount = thisWeek.count;
     stats.weekNeed = thisWeek.need;
 
+    const { frequency } = goal.config;
+    if (frequency === 'yearly' || frequency === 'occasional') {
+      const count = [...done].filter((d) => d >= start && d <= end).length;
+      return frequency === 'yearly' ? { ...stats, yearly: true, yearCount: count, yearNeed: goal.config.perYear }
+        : { ...stats, occasional: true, dayCount: count };
+    }
     if (end < start) return stats;
     let run = 0;
     const add = (met, unfinished) => {
@@ -232,13 +281,24 @@ const P27 = (() => {
 
   /* ---------- Scoring ----------
      completion() is the one place that decides how complete a goal is (0 to 100).
-     Points, totals, the competition page and the monthly comparison all come from it. */
+     Points, totals, the competition page and the monthly comparison all come from it.
+     It depends on the date (a "now and then" goal fills at the year's end), so every function on the way
+     takes the day asked about. There is no clock here, and a missing day is an error, never a guess. */
+
+  const needDay = (day) => { if (!isDay(day)) throw new Error(`A date is needed to score a goal, not ${day}`); return day; };
+  const isNowAndThen = (goal) => goal.type === 'habit' && goal.config.frequency === 'occasional';
 
   /* Share of ALL habit periods in the year that were met, so an early perfect run stays small. */
-  function habitShare(goal) {
+  function habitShare(goal, day) {
+    needDay(day);
     const start = goal.startDate > YEAR_START ? goal.startDate : YEAR_START;
     if (start > YEAR_END) return 0;
     const done = new Set(goal.checkins.filter((d) => d >= start && d <= YEAR_END));
+    if (goal.config.frequency === 'occasional') {
+      const { perDay, cap, fullDays } = NOW_AND_THEN;
+      return day >= YEAR_END && done.size >= fullDays ? 100 : Math.min(cap, done.size * perDay);
+    }
+    if (goal.config.frequency === 'yearly') return Math.min(100, (done.size / goal.config.perYear) * 100);
     if (goal.config.frequency !== 'weekly') return (done.size / (dayNum(YEAR_END) - dayNum(start) + 1)) * 100;
     let met = 0;
     let periods = 0;
@@ -279,18 +339,19 @@ const P27 = (() => {
   }
 
   /* The percentage worked out from the goal's own records, ignoring manual values and completion. */
-  function calculated(goal) {
+  function calculated(goal, day) {
     const template = templateOf(goal);
     const none = (note = '') => ({ pct: 0, note });
     // Below the target, rounding must never produce 100.
     const share = (pct, full) => ({ pct: full ? 100 : Math.min(clamp(pct), 99.99), note: '' });
     if (goal.type === 'completion') return none();
     if (goal.type === 'milestone') {
+      // Steps count from two up: one tick on a single step must not give everything. Ticks never reach 100.
       const count = goal.milestones.filter((m) => m.done).length;
-      return count ? share((count / goal.milestones.length) * 100, count === goal.milestones.length) : none();
+      return count && goal.milestones.length > 1 ? share((count / goal.milestones.length) * 100, false) : none();
     }
     if (goal.type === 'habit') {
-      const pct = habitShare(goal);
+      const pct = habitShare(goal, day);
       return share(pct, pct >= 100);
     }
     if (goal.type === 'numerical') {
@@ -309,7 +370,7 @@ const P27 = (() => {
       const metrics = bodyMetrics(goal);
       // A metric that started in target is left out while it stays there; anything missing counts 0.
       const counted = metrics.filter((m) => !(m.baselineInTarget && m.reached));
-      if (!counted.length) return none('Both starting values are already in target, so this stays at 0% until you mark it complete.');
+      if (!counted.length) return none('Both starting values are already in target, so this stays at 0% until you log them and mark it complete.');
       const sum = counted.reduce((total, m) => total + (m.pct ?? 0), 0);
       const notes = metrics.map((m) => {
         if (m.baseline === null || m.current === null) return `${m.label}: counts as 0% until it has a starting value and an entry.`;
@@ -321,21 +382,86 @@ const P27 = (() => {
     const result = trackedPerformance(goal);
     // Judged on the starting value alone, so the explanation shows before anything is logged.
     const start = goal.config.baseline;
-    if (start !== null && measure(start, start, goal.config, template === 'golf').baselineInTarget) return none('Your starting value is already in target, so this stays at 0% until you mark it complete.');
+    if (start !== null && measure(start, start, goal.config, template === 'golf').baselineInTarget) return none('Your starting value is already in target, so this stays at 0% until you log a number and mark it complete.');
     if (start === null) return none('Add a starting value to earn points.');
     if (result.value === null) return none('Log an entry to earn points.');
     return result.pct === null ? none('The starting value leaves nothing to measure progress from.') : share(result.pct, result.pct >= 100);
   }
 
+  /* A count or measurement that has a target its records do not meet. False with no target to judge by. */
+  function shortOfTarget(goal) {
+    const template = templateOf(goal);
+    const c = goal.config;
+    if (goal.type === 'numerical') {
+      const entry = currentEntry(goal);
+      // A loan's target is a zero balance; with no starting balance, only a balance still owed counts against it.
+      if (template === 'loan') return c.baseline > 0 ? !(entry && entry.value === 0) : !!entry && entry.value > 0;
+      const value = template === 'money' ? earnings(goal) : entry ? entry.value : null;
+      return c.target > 0 && (value === null || value < c.target);
+    }
+    if (goal.type !== 'performance') return false;
+    if (template === 'body') return bodyMetrics(goal).some((m) => m.rule.target !== null && !m.reached);
+    if (template === 'golf') return c.target !== null && !measure(scoringAverage(goal), null, c, true).reached;
+    const hasTarget = c.direction === 'range' ? c.min !== null && c.max !== null : c.target !== null;
+    const entry = latest(goal.measurements.filter((m) => m.metric === 'main'));
+    return hasTarget && !measure(entry ? entry.value : null, null, c).reached;
+  }
+
+  /* May this goal be marked complete on `day`? Never for unfinished counting, measuring or check-offs. */
+  function finishable(goal, day) {
+    needDay(day);
+    const template = templateOf(goal);
+    if (goal.type === 'habit') return habitShare(goal, day) >= 100;
+    if (goal.type === 'numerical') {
+      if (template === 'loan') return goal.config.baseline > 0 && currentEntry(goal)?.value === 0;
+      return goal.config.target > 0 && !shortOfTarget(goal);
+    }
+    if (goal.type !== 'performance') return true;
+    if (template === 'body') return bodyMetrics(goal).every((m) => m.reached);
+    if (template === 'golf') return goal.config.target !== null && !shortOfTarget(goal);
+    const c = goal.config;
+    return (c.direction === 'range' ? c.min !== null && c.max !== null : c.target !== null) && !shortOfTarget(goal);
+  }
+
+  /* A completed count or measurement stands if its target is met now or was met on the day it was marked
+     complete, so a later, worse entry takes nothing away. */
+  const onCompletionDay = (goal) => asOf(goal, goal.completedAt);
+  // A loan with no starting balance cannot be newly completed, but a zero balance still counts as paid.
+  const metTarget = (goal, day) => (templateOf(goal) === 'loan' ? currentEntry(goal)?.value === 0 : finishable(goal, day));
+  function stands(goal, day) {
+    needDay(day);
+    if (goal.type !== 'numerical' && goal.type !== 'performance') return finishable(goal, day);
+    return metTarget(goal, day) || metTarget(onCompletionDay(goal), goal.completedAt);
+  }
+  /* Has a target, and missed it both now and on the completion day. A loan must show a zero balance by
+     that day: with no starting balance, having no entry yet proves nothing. */
+  const missedTarget = (goal) => shortOfTarget(goal)
+    && (templateOf(goal) === 'loan' ? !metTarget(onCompletionDay(goal), goal.completedAt) : shortOfTarget(onCompletionDay(goal)));
+
   /* {pct 0..100, source: 'complete'|'manual'|'agreed'|'calculated', date, note} */
-  function completion(goal) {
-    if (goal.status === 'completed') return { pct: 100, source: 'complete', date: goal.completedAt, note: '' };
+  function completion(goal, day) {
+    needDay(day);
+    const habit = goal.type === 'habit';
+    if (goal.status === 'completed') {
+      // A habit is only as complete as its check-offs, whatever its status says.
+      if (!habit || habitShare(goal, day) >= 100) return { pct: 100, source: 'complete', date: goal.completedAt, note: '' };
+      return { ...calculated(goal, day), source: 'calculated', date: null };
+    }
     // A value carried over from another device applies to every tracking type; hand-set ones only to some.
     const manual = latest(goal.overrides);
-    if (manual && manual.pct !== null && (manual.carried || MANUAL_TYPES.includes(goal.type))) {
+    if (manual && manual.pct !== null && (manual.carried || (MANUAL_TYPES.includes(goal.type) && !(habit && manual.pct >= 100)))) {
       return { pct: manual.pct, source: manual.carried ? 'carried' : manual.agreed ? 'agreed' : 'manual', date: manual.date, note: '' };
     }
-    return { ...calculated(goal), source: 'calculated', date: null };
+    return { ...calculated(goal, day), source: 'calculated', date: null };
+  }
+
+  /* A "now and then" goal whose own check-offs make it full on `day` (only from Dec 31). Such a goal
+     is marked completed without being asked; a hand-set or carried value is never promoted. */
+  function fullAtYearEnd(goal, day) {
+    needDay(day);
+    if (!isNowAndThen(goal) || day < YEAR_END) return false;
+    const c = completion({ ...goal, status: 'in_progress' }, day);
+    return c.source === 'calculated' && c.pct >= 100;
   }
 
   /* Never rounds up to 100. */
@@ -343,18 +469,19 @@ const P27 = (() => {
   const pts = (n) => n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   /* Points are worked in cents so that displayed goal points always add up to displayed totals. */
-  function goalCents(goal, points) {
+  function goalCents(goal, points, day) {
     const worth = points[goal.difficulty];
-    const { pct } = completion(goal);
+    const { pct } = completion(goal, day);
     if (pct >= 100) return worth * 100;
     return Math.max(0, Math.min(Math.round(worth * pct), worth * 100 - 1));
   }
-  const goalPoints = (goal, points) => goalCents(goal, points) / 100;
+  const goalPoints = (goal, points, day) => goalCents(goal, points, day) / 100;
 
   /* Points are derived, never stored. Archived goals are left out of everything.
      Totals, completion and the difficulty buckets cover regular goals. Bonus goals are counted
      apart, and their points are added to `earned`, so a bonus never lowers a percentage. */
-  function score(profile, points) {
+  function score(profile, points, day) {
+    needDay(day);
     const goals = profile.goals.filter((g) => !g.archived);
     const blank = () => ({ total: 0, completed: 0, cents: 0, possible: 0, sum: 0 });
     const all = blank();
@@ -362,8 +489,8 @@ const P27 = (() => {
     const bonus = { total: 0, completed: 0, cents: 0 };
     let inProgress = 0;
     for (const goal of goals) {
-      const { pct } = completion(goal);
-      const cents = goalCents(goal, points);
+      const { pct } = completion(goal, day);
+      const cents = goalCents(goal, points, day);
       const done = goal.status === 'completed';
       if (isBonus(goal)) {
         bonus.total++;
@@ -421,7 +548,8 @@ const P27 = (() => {
     return Array.from({ length: 12 }, (_, i) => {
       if (i >= monthsSoFar(today)) return null;
       const end = monthEnd(i);
-      return score(end >= today ? profile : { ...profile, goals: profile.goals.map((g) => asOf(g, end)) }, points);
+      // A past month is scored as of its own last day, so year-end credit shows from December only.
+      return end >= today ? score(profile, points, today) : score({ ...profile, goals: profile.goals.map((g) => asOf(g, end)) }, points, end);
     });
   }
 
@@ -434,11 +562,11 @@ const P27 = (() => {
     return {
       id: profile.id,
       name: profile.name,
-      ...score(profile, points),
+      ...score(profile, points, today),
       monthly: monthly(profile, points, today).map((m) => (m ? m.earned : null)),
       recent: done.slice(0, 5).map((g) => ({ title: g.isPrivate ? null : g.title, date: g.completedAt })),
       reviewable: live.filter((g) => !g.isPrivate && MANUAL_TYPES.includes(g.type) && g.status !== 'completed').map((g) => {
-        const { pct, source, date } = completion(g);
+        const { pct, source, date } = completion(g, today);
         return { id: g.id, title: g.title, pct, source, date };
       }),
     };
@@ -470,8 +598,8 @@ const P27 = (() => {
         position,
         status: g.status,
         completedOn: g.completedAt,
-        pct: completion(g).pct,
-        points: goalPoints(g, points),
+        pct: completion(g, today).pct,
+        points: goalPoints(g, points, today),
         ...(g.isPrivate ? {} : { title: g.title }),
       })),
     };
@@ -505,20 +633,28 @@ const P27 = (() => {
       const mine = local.get(row.id);
       if (mine && hasProgress(mine)) return row.private && !mine.isPrivate ? { ...mine, isPrivate: true } : mine;
       const known = starter.get(row.id);
-      const goal = JSON.parse(JSON.stringify(mine || known || newGoal({ id: row.id })));
+      const goal = upgradeGoal(JSON.parse(JSON.stringify(mine || known || newGoal({ id: row.id }))), mine ? undefined : profile.id, row);
       // A title typed here for a private goal is kept, even if the synced copy still shows an older one.
       const ownTitle = mine?.isPrivate && mine.title !== UNKNOWN;
       const title = !ownTitle && !row.private && row.title ? row.title : goal.title || UNKNOWN;
-      const done = row.status === 'completed' && isDay(row.completedOn);
+      let done = row.status === 'completed' && isDay(row.completedOn);
+      let pct = share(row.pct);
+      let started = row.status === 'in_progress' || mine?.status === 'in_progress';
+      // A habit's check-offs stay on the old phone, so it never arrives as completed. A full value
+      // from before 2027 cannot be real; a later one is carried, with the warning that says so.
+      if (goal.type === 'habit' && (done || pct >= 100)) {
+        pct = (done ? row.completedOn : day) < YEAR_START ? 0 : 100;
+        done = false;
+        started = true;
+      }
       Object.assign(goal, {
         title,
         difficulty: isBonus(goal) ? 'easy' : DIFFICULTIES.includes(row.difficulty) ? row.difficulty : goal.difficulty,
         isPrivate: !!row.private || !!mine?.isPrivate,
         archived: !!row.archived,
-        status: done ? 'completed' : row.status === 'in_progress' || mine?.status === 'in_progress' ? 'in_progress' : 'not_started',
+        status: done ? 'completed' : started ? 'in_progress' : 'not_started',
         completedAt: done ? row.completedOn : null,
       });
-      const pct = share(row.pct);
       goal.overrides = !done && pct > 0 ? [{ date: day, at, pct, agreed: false, carried: true }] : [];
       return goal;
     });
@@ -554,9 +690,9 @@ const P27 = (() => {
 
   /* Another person's goals as anyone may see them: built field by field, the name only when the goal
      is not private. From this device's copy while signed out, from the synced rows while signed in. */
-  const publicGoals = (profile, points) => profile.goals.filter((g) => !g.archived).map((g) => ({
+  const publicGoals = (profile, points, day) => profile.goals.filter((g) => !g.archived).map((g) => ({
     id: g.id, title: g.isPrivate ? null : g.title, difficulty: g.difficulty, bonus: isBonus(g), status: g.status,
-    completedOn: g.completedAt, pct: completion(g).pct, points: goalPoints(g, points),
+    completedOn: g.completedAt, pct: completion(g, day).pct, points: goalPoints(g, points, day),
   }));
   const publicRows = (rows) => rows.filter((r) => !r.archived).sort((a, b) => a.position - b.position).map((r) => ({
     id: String(r.id), title: r.private || !r.title ? null : String(r.title),
@@ -590,7 +726,7 @@ const P27 = (() => {
   /* One summary per goal for rows, cards and banners: {pct|null, metric, reached} */
   function progress(goal, today) {
     const tracked = trackedProgress(goal, today);
-    const { pct, source } = completion(goal);
+    const { pct, source } = completion(goal, today);
     // A completion goal has no bar until something sets a percentage.
     return { ...tracked, pct: goal.type === 'completion' && source === 'calculated' ? null : pct, reached: tracked.reached || pct >= 100 };
   }
@@ -644,6 +780,23 @@ const P27 = (() => {
     return trackedPerformance(goal);
   }
 
+  /* ---------- Now and then: what to suggest today ----------
+     Worked out from the date and check-offs before today, so nothing is stored or synced and ticking
+     one does not reshuffle the day. Goals not done this week come first; the start moves on two places
+     a day, so each gets a turn. */
+  const SUGGESTIONS_A_DAY = 2;
+  function suggestNowAndThen(profile, day) {
+    if (needDay(day) < YEAR_START || day > YEAR_END) return [];
+    const monday = weekStart(day);
+    // One completed by today's check-off (Dec 31) stays where it was.
+    const list = profile.goals.filter((g) => isNowAndThen(g) && !g.archived && g.startDate <= day
+      && (g.status !== 'completed' || (g.completedAt === day && g.checkins.includes(day))));
+    if (!list.length) return [];
+    const from = ((dayNum(day) - dayNum(YEAR_START)) * SUGGESTIONS_A_DAY) % list.length;
+    const doneThisWeek = (g) => Number(g.checkins.some((d) => d >= monday && d < day));
+    return list.slice(from).concat(list.slice(0, from)).sort((a, b) => doneThisWeek(a) - doneThisWeek(b)).slice(0, SUGGESTIONS_A_DAY);
+  }
+
   /* ---------- Steps for today ----------
      Kept on this device only: never in summary(), syncPayload(), Activity or points.
      profile.steps = { day, items, goals: when each was last suggested, ideas: when shown and whether ticked } */
@@ -661,7 +814,7 @@ const P27 = (() => {
   const goalAlive = (goal) => !!goal && !goal.archived && goal.status !== 'completed';
   // Daily check-in habits are already in the Today list once 2027 starts.
   const canSuggest = (goal, day) => goalAlive(goal)
-    && (!hasCheckins(goal) || day < YEAR_START || (goal.type === 'habit' && goal.config.frequency === 'weekly'));
+    && (!hasCheckins(goal) || day < YEAR_START || (goal.type === 'habit' && goal.config.frequency !== 'daily'));
 
   /* Today's list. A goal that is done, archived or deleted takes its unticked steps with it. */
   function todaysSteps(profile, day) {
@@ -903,7 +1056,7 @@ const P27 = (() => {
   const config = object({
     unit: text(30), target: nullable(amount), target2: nullable(amount), direction: oneOf(...DIRECTIONS),
     baseline: nullable(amount), tolerance: nullable(amount), min: nullable(amount), max: nullable(amount),
-    frequency: oneOf('daily', 'weekly'), perWeek: integer(1, 7), definition: text(1000), weight: metric, fat: metric,
+    frequency: oneOf('daily', 'weekly', 'yearly', 'occasional'), perWeek: integer(1, 7), perYear: integer(1, 365), definition: text(1000), weight: metric, fat: metric,
   });
   const goalShape = object({
     id, title: text(200), description: text(4000), difficulty: oneOf(...DIFFICULTIES), category: text(40),
@@ -950,7 +1103,7 @@ const P27 = (() => {
     goals: list(object({ id, day }), 500),
     ideas: list(object({ goalId: id, ideaId: text(40), day, done: bool }), MAX_IDEA_HISTORY, (e) => `${e.goalId} ${e.ideaId}`),
   });
-  const profileShape = object({ id: oneOf(...PERSON_IDS), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews, steps });
+  const profileShape = object({ id: oneOf(...PERSON_IDS), name: text(30), goals: list(goal, 500), activity: list(activity, 100000), reviews, steps, corrected: list(id, 500, (x) => x) });
   const profile = (v, p) => {
     profileShape(v, p);
     if (v.goals.some((g) => isBonus(g) && g.difficulty !== 'easy')) bad(`${p}.goals`, 'a bonus goal must be easy');
@@ -1030,6 +1183,31 @@ const P27 = (() => {
       data.schemaVersion = 6;
       return data;
     },
+    // 6 to 7: the yearly number, and goals marked complete without the records to show it go back to
+    // In progress. Nothing is removed; `corrected` drives a one-time note.
+    6: (data) => {
+      for (const owner of Array.isArray(data.profiles) ? data.profiles : []) {
+        if (!owner) continue;
+        owner.corrected = [];
+        for (const goal of Array.isArray(owner.goals) ? owner.goals : []) {
+          if (!goal?.config) continue;
+          goal.config.perYear ??= DEFAULT_PER_YEAR;
+          retune(owner.id, goal);
+          if (goal.status !== 'completed') continue;
+          let short = false;
+          // A habit is judged on the day it was marked complete.
+          try { short = goal.type === 'habit' ? habitShare(goal, goal.completedAt) < 100 : missedTarget(goal); } catch { /* left for the validator */ }
+          if (!short) continue;
+          goal.status = 'in_progress';
+          goal.completedAt = null;
+          // Activity no longer says it was completed.
+          if (Array.isArray(owner.activity)) owner.activity = owner.activity.filter((a) => !(a?.goalId === goal.id && a.ref === 'done'));
+          owner.corrected.push(goal.id);
+        }
+      }
+      data.schemaVersion = 7;
+      return data;
+    },
   };
   function migrate(data) {
     let result = data;
@@ -1043,8 +1221,8 @@ const P27 = (() => {
 
   return {
     SCHEMA_VERSION, APP_ID, YEAR_START, YEAR_END, DIFFICULTIES, TYPES, STATUSES, DEFAULT_POINTS, MAX_POINTS, TEMPLATE_TYPE, MANUAL_TYPES, MIGRATIONS,
-    PEOPLE, PERSON_IDS, defaultName, MAX_BONUS, REGULAR_LIMIT, BONUS_PREFIX, isBonus, standings, addKind, liveBonus, capBonus, publicGoals, publicRows,
-    hasCheckins, isDollars, habitShare, asOf, completion, pctText, pts, goalPoints, monthsSoFar, monthly, summary,
+    PEOPLE, PERSON_IDS, defaultName, NOW_AND_THEN, isNowAndThen, fullAtYearEnd, suggestNowAndThen, MAX_BONUS, REGULAR_LIMIT, BONUS_PREFIX, isBonus, standings, addKind, liveBonus, capBonus, publicGoals, publicRows,
+    hasCheckins, isDollars, habitShare, asOf, completion, finishable, shortOfTarget, stands, missedTarget, upgradeGoal, pctText, pts, goalPoints, monthsSoFar, monthly, summary,
     localDay, dayNum, addDays, weekday, weekStart, isDay, isMonth, formatDay, yearInfo,
     newId, newGoal, freshState,
     templateOf, latestFirst, latest, currentEntry, earnings, roundsIn2027, scoringAverage, formatAverage,

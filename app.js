@@ -124,7 +124,7 @@ const ui = {
   page: 'overview', goalId: null, quick: null, editing: false, dirty: false, entryId: null, calMonth: null,
   search: '', show: 'todo', status: 'all', difficulty: 'all', category: 'all', reorder: false, showArchived: false, reviewOpen: false,
   more: {}, closed: {}, allWins: false, breakUp: null, pendingMore: null, focus: null, timeline: 'all', limit: 10, reviewMonth: null, showAllToday: false, importError: '',
-  photo: null, photosOf: null, photosPage: null, collageOpen: false, addingStep: false, person: null, boardFrom: null,
+  photo: null, photosOf: null, photosPage: null, collageOpen: false, addingStep: false, person: null, boardFrom: null, kind: null,
   authError: '', authBusy: false, passwordOpen: false, passwordNote: '',
 };
 
@@ -180,22 +180,31 @@ const report = (message, action) => toast(persisted ? message : 'Not saved on th
 
 /* Change one goal (or, with goalId null, general notes) and offer Undo.
    `owner` is the active profile unless a group review names the other one.
-   A change without a message leaves any offered Undo in place. `undone` runs after that Undo. */
-function change(goalId, mutate, message, owner = profile(), undone) {
+   A change without a message leaves any offered Undo in place. `undone` runs after that Undo.
+   The message ends with what the change earned or lost, unless `earned` is false. */
+function change(goalId, mutate, message, owner = profile(), undone, { earned = true } = {}) {
   const slice = () => {
     const current = state.profiles.find((p) => p.id === owner.id);
     return clone({ goal: findGoal(goalId, current) || null, activity: current.activity.filter((a) => a.goalId === goalId) });
   };
   const before = slice();
+  let demoted = false;
+  let gained = 0;
   const kept = commit(() => {
     const current = state.profiles.find((p) => p.id === owner.id);
     const goal = findGoal(goalId, current);
+    const was = goal && clone(goal);
     mutate(goal, current);
-    if (goal) goal.updatedAt = now();
+    if (!goal) return;
+    demoted = demote(was, goal, current);
+    goal.updatedAt = now();
+    gained = Math.round((P27.goalPoints(goal, points(), today()) - P27.goalPoints(was, points(), today())) * 100) / 100;
   });
-  if (kept && message) {
+  if (kept && (message || demoted)) {
     const step = { profileId: owner.id, goalId, before, after: slice() };
-    report(message, () => { undo(step); undone?.(); });
+    const said = demoted ? (message ? `${message} · back in progress` : 'Back in progress') : message;
+    const worth = earned && gained ? ` · ${gained > 0 ? '+' : '−'}${P27.pts(Math.abs(gained))} points` : '';
+    report(`${said}${worth}`, () => { undo(step); undone?.(); });
   }
   render();
   return kept;
@@ -255,6 +264,19 @@ function revertList(before, after, current) {
   return result;
 }
 
+/* A completed goal that an edit has made unfinished goes back to In progress. True if it did. */
+function demote(was, goal, owner) {
+  if (was?.status !== 'completed' || goal.status !== 'completed' || P27.stands(goal, today())) return false;
+  // Completed with nothing to judge by (no target) stays, until the edit gives it a target it misses.
+  // A goal changed into a habit has only its check-offs to go by, so it never stays done without them.
+  const nowHabit = goal.type === 'habit' && was.type !== 'habit';
+  if (!nowHabit && !P27.stands(was, today()) && !(P27.missedTarget(goal) && !P27.missedTarget(was))) return false;
+  goal.status = 'in_progress';
+  goal.completedAt = null;
+  forget(owner, goal.id, 'done');
+  return true;
+}
+
 function undo({ profileId, goalId, before, after }) {
   if (Store.stale()) reload();
   if (blocked) return;
@@ -278,6 +300,13 @@ function undo({ profileId, goalId, before, after }) {
   const logged = (g, events) => g.log.length + g.checkins.length + g.measurements.length + g.rounds.length + g.income.length + g.milestones.filter((m) => m.done).length
     + events.filter(isWin).length + (P27.latest(g.overrides)?.pct > 0 ? 1 : 0);
   if (nextGoal && goal.status === 'in_progress' && nextGoal.status === 'not_started' && logged(nextGoal, nextActivity) > logged(before.goal, before.activity)) nextGoal.status = 'in_progress';
+  // The year-end completion that followed from the action goes with it (a hand-set or carried value is back).
+  if (nextGoal?.status === 'completed' && nextGoal.completedAt === P27.YEAR_END && before.goal && after.goal && before.goal.status !== 'completed'
+    && P27.fullAtYearEnd(after.goal, today()) && !P27.fullAtYearEnd(nextGoal, today())) {
+    nextGoal.status = 'in_progress';
+    nextGoal.completedAt = null;
+    nextActivity = nextActivity.filter((a) => a.ref !== 'done');
+  }
   if (same(nextGoal, bare(goal)) && same(nextActivity, activity)) {
     toast('Nothing to undo: that change is already gone.');
     return;
@@ -288,6 +317,7 @@ function undo({ profileId, goalId, before, after }) {
       owner.goals[owner.goals.indexOf(goal)] = nextGoal;
     }
     owner.activity = owner.activity.filter((a) => a.goalId !== goalId).concat(nextActivity);
+    if (goal) demote(goal, nextGoal, owner);
   });
   if (kept) report('Undone');
   render();
@@ -344,9 +374,13 @@ const started = (goal) => { if (goal.status === 'not_started') goal.status = 'in
 function setStatus(goalId, status) {
   const goal = findGoal(goalId);
   if (!goal || goal.status === status) return;
+  if (status === 'completed' && !P27.finishable(goal, today())) { toast(finishNote(goal)); return; }
+  // Reopening one of these would be undone at once, so say why instead.
+  if (status !== 'completed' && goal.status === 'completed' && P27.fullAtYearEnd(goal, today())) { toast(`It stays done: checked off on ${P27.NOW_AND_THEN.fullDays} or more days.`); return; }
   const wasDone = goal.status === 'completed';
-  const gained = P27.goalPoints({ ...goal, status, completedAt: status === 'completed' ? today() : null }, points()) - P27.goalPoints(goal, points());
-  const message = status === 'completed' ? `Goal completed · +${P27.pts(gained)} pts` : wasDone ? `Reopened · ${P27.pts(-gained)} pts removed` : 'Status updated';
+  const gained = P27.goalPoints({ ...goal, status, completedAt: status === 'completed' ? today() : null }, points(), today()) - P27.goalPoints(goal, points(), today());
+  const message = status === 'completed' ? `Goal completed${gained > 0 ? ` · +${P27.pts(gained)} points` : ''}`
+    : wasDone ? `Reopened${gained < 0 ? ` · ${P27.pts(-gained)} points removed` : ''}` : 'Status updated';
   change(goalId, (g, owner) => {
     g.status = status;
     g.completedAt = status === 'completed' ? today() : null;
@@ -355,13 +389,18 @@ function setStatus(goalId, status) {
       forget(owner, g.id, 'done');
       if (!wasDone && status === 'in_progress') record(owner, g, 'progress', 'Started', 'started');
     }
-  }, message);
+  }, message, undefined, undefined, { earned: false });
 }
 
 function toggleCheckin(goalId, day) {
   const goal = findGoal(goalId);
   if (!goal || day < P27.YEAR_START || day > P27.YEAR_END || day > today()) return;
   const has = goal.checkins.includes(day);
+  let week = '';
+  if (goal.type === 'habit' && goal.config.frequency === 'weekly' && P27.weekStart(day) === P27.weekStart(today())) {
+    const s = P27.habitStats({ ...goal, checkins: has ? goal.checkins.filter((d) => d !== day) : goal.checkins.concat(day) }, today());
+    if (s.weekCount < s.weekNeed) week = ` · ${s.weekCount} of ${s.weekNeed} this week`;
+  }
   change(goalId, (g, owner) => {
     const ref = `c:${day}`;
     if (has) {
@@ -373,7 +412,28 @@ function toggleCheckin(goalId, day) {
       started(g);
       record(owner, g, 'progress', `Checked in for ${P27.formatDay(day, { month: 'short', day: 'numeric' })}`, ref, day);
     }
-  }, has ? 'Check-in removed' : 'Checked in');
+  }, `${has ? 'Check-in removed' : 'Checked in'}${week}`);
+}
+
+/* From Dec 31 a "now and then" goal done on enough days is marked completed by itself, dated Dec 31.
+   Only for goals this device records: every profile while signed out, your own on the tracking phone.
+   Removing check-offs takes it back (demote). */
+function settleYearEnd() {
+  const day = today();
+  const me = Sync.person();
+  if (day < P27.YEAR_END || Store.stale() || (me && Sync.meta().mode !== 'tracking')) return;
+  const due = (p) => p.goals.filter((g) => !g.archived && g.status !== 'completed' && P27.fullAtYearEnd(g, day));
+  const owners = state.profiles.filter((p) => (!me || p.id === me) && due(p).length).map((p) => p.id);
+  if (!owners.length) return;
+  commit((s) => {
+    for (const owner of s.profiles.filter((p) => owners.includes(p.id))) {
+      for (const goal of due(owner)) {
+        goal.status = 'completed';
+        goal.completedAt = P27.YEAR_END;
+        record(owner, goal, 'completion', 'Completed', 'done', P27.YEAR_END);
+      }
+    }
+  });
 }
 
 /* A dated manual percentage (null clears it). The latest one wins; one is kept per day. */
@@ -403,7 +463,7 @@ const LEVELS = [[10, 'Just started'], [25, 'A quarter'], [50, 'Halfway'], [75, '
 const levelName = (pct) => LEVELS.find(([v]) => v === pct)?.[1] ?? `${P27.num(pct)}%`;
 /* The percentage that was set rather than counted, or null. */
 function handSet(goal) {
-  const c = P27.completion(goal);
+  const c = P27.completion(goal, today());
   return ['manual', 'agreed', 'carried'].includes(c.source) ? c.pct : null;
 }
 
@@ -584,7 +644,7 @@ function meter(goal, cls = '') {
   let filled = 0;
   if (goal.status !== 'completed' && handSet(goal) === null) {
     if (goal.type === 'milestone') {
-      total = goal.milestones.length;
+      total = goal.milestones.length > 1 ? goal.milestones.length : 0; // one step is not a count
       filled = stepCount(goal);
     } else if (goal.type === 'numerical' && !P27.isDollars(goal) && !isBest(goal)) {
       total = goal.config.target;
@@ -716,7 +776,7 @@ const hbars = (rows) => `<ul class="hbars">${rows.map((r) => `<li><span class="h
 const shortPts = (n) => P27.pts(n).replace(/\.00$/, '');
 /* Everyone in order, each with their totals and the goals anyone may see (`goals`). */
 const everyone = () => (Sync.person() ? Sync.sides()
-  : state.profiles.map((p) => ({ ...P27.summary(p, points(), today()), goals: P27.publicGoals(p, points()) })));
+  : state.profiles.map((p) => ({ ...P27.summary(p, points(), today()), goals: P27.publicGoals(p, points(), today()) })));
 const doneText = (s) => `${s.completed} of ${s.total} done${s.bonus.completed ? ` · ${s.bonus.completed} bonus` : ''}`;
 const ordinal = (n) => `${n}${['th', 'st', 'nd', 'rd'][n] || 'th'}`;
 const bonusTag = (goal) => (P27.isBonus(goal) ? '<span class="row-sub bonus-tag">Bonus</span>' : '');
@@ -767,7 +827,7 @@ const weekText = (s) => (s.weekCount >= s.weekNeed ? 'Done this week' : `${s.wee
 /* The few characters shown beside a goal's title. Empty when there is nothing to say. */
 function shortValue(goal) {
   const template = P27.templateOf(goal);
-  if (goal.type === 'milestone' && goal.milestones.length) return stepsText(goal);
+  if (goal.type === 'milestone' && goal.milestones.length && (goal.milestones.length > 1 || !logsWins(goal))) return stepsText(goal);
   if (logsWins(goal)) {
     const level = handSet(goal);
     const count = winsOf(goal.id).length;
@@ -778,6 +838,7 @@ function shortValue(goal) {
   if (goal.type === 'habit') {
     const s = P27.habitStats(goal, today());
     const done = daysDone(goal);
+    if (s.yearly) return `${s.yearCount} of ${s.yearNeed}`;
     return s.weekly ? weekText(s) : done ? plural(done, 'day') : '';
   }
   if (goal.type === 'numerical') {
@@ -883,7 +944,7 @@ function addStepControl(count) {
 function habitTile(goal, day) {
   const s = P27.habitStats(goal, day);
   const done = goal.checkins.includes(day);
-  const week = s.weekly ? weekText(s) : '';
+  const week = s.weekly ? weekText(s) : s.yearly ? `${s.yearCount} of ${s.yearNeed} this year` : s.occasional ? `${plural(s.dayCount, 'day')} done` : '';
   return `<li>${btn('checkin', `<span class="circle" aria-hidden="true">${icon('check')}</span><span class="tile-text"><span class="tile-title">${esc(goal.title)}</span>${week ? `<small>${week}</small>` : ''}</span>`,
     { id: goal.id, cls: 'tile', extra: `aria-pressed="${done}" aria-label="${esc(week ? `${goal.title}, ${week}` : goal.title)}"` })}</li>`;
 }
@@ -897,12 +958,14 @@ function todaySection() {
   const habits = year.after ? [] : activeGoals().filter((g) => P27.hasCheckins(g) && g.status !== 'completed');
   const due = year.before ? [] : habits.filter((g) => {
     const s = P27.habitStats(g, day);
-    return g.checkins.includes(day) || !(s.weekly && s.weekCount >= s.weekNeed);
+    if (s.occasional) return false; // only ever a suggestion
+    return g.checkins.includes(day) || !(s.yearly || (s.weekly && s.weekCount >= s.weekNeed)); // yearly is never "due"
   });
+  const suggested = year.after ? [] : P27.suggestNowAndThen(profile(), day);
   const links = year.before ? setupLinks() : [];
   const shown = ui.showAllToday ? due : due.slice(0, 8);
   const ticked = due.filter((g) => g.checkins.includes(day)).length;
-  const allDone = (steps.length > 0 || (!year.before && habits.length > 0)) && steps.every((i) => i.done) && ticked === due.length;
+  const allDone = (steps.length > 0 || (!year.before && habits.some((g) => !['yearly', 'occasional'].includes(g.config.frequency)))) && steps.every((i) => i.done) && ticked === due.length;
   const stepList = steps.length ? `<ul class="rows">${steps.map(stepRow).join('')}</ul>` : '';
   return {
     html: `<section class="section today">
@@ -911,10 +974,11 @@ function todaySection() {
       ${shown.length ? `<ul class="tiles">${shown.map((g) => habitTile(g, day)).join('')}</ul>` : ''}
       ${due.length > 8 ? btn('showAllToday', ui.showAllToday ? 'Show fewer' : `Show all (${due.length})`, { cls: 'ghost' }) : ''}
       ${year.before && habits.length ? '<p class="muted">Habits start Jan 1.</p>' : ''}
+      ${suggested.length ? `<div class="now-and-then"><h3 class="label">Now and then · if you like</h3><ul class="tiles">${suggested.map((g) => habitTile(g, day)).join('')}</ul></div>` : ''}
       ${editable ? `<div class="card steps-card"><h3 class="label">Steps for today · optional</h3>${stepList}${addStepControl(steps.length)}</div>` : ''}
       ${links.length ? more('setup', `<ul class="links">${links.join('')}</ul>`, `Optional setup (${links.length})`) : ''}
     </section>`,
-    listed: shown.map((g) => g.id),
+    listed: shown.concat(suggested).map((g) => g.id),
   };
 }
 
@@ -962,12 +1026,22 @@ function versusRow() {
   return link('#/compete', text, line2);
 }
 
+/* Shown once after an update or restore put wrongly completed goals back. Names are under a tap. */
+function correctedNotice() {
+  if (viewing()) return '';
+  const goals = profile().corrected.map((id) => findGoal(id)).filter((g) => g && !g.archived && g.status !== 'completed');
+  if (!goals.length) return '';
+  return `<div class="card notice corrected"><p>${goals.length === 1 ? '1 goal is' : `${goals.length} goals are`} back in progress. Points now follow what you log.</p>
+    ${more('corrected', `<ul class="public">${goals.map((g) => `<li>${esc(g.title)}</li>`).join('')}</ul>`, 'Which ones')}
+    <div class="buttons">${btn('dismissCorrected', 'OK')}</div></div>`;
+}
+
 function renderOverview() {
   const year = P27.yearInfo(today());
   const goals = activeGoals();
-  const head = `${pageHead('PROJECT 2027')}${syncNotice()}`;
+  const head = `${pageHead('PROJECT 2027')}${syncNotice()}${correctedNotice()}`;
   if (!goals.length) return `${head}<div class="single">${noGoals()}<p class="muted center">${daysLine(year)}</p></div>`;
-  const s = P27.score(profile(), points());
+  const s = P27.score(profile(), points(), today());
   const { html: todayHtml, listed } = todaySection();
   const pinned = goals.filter((g) => g.pinned && !listed.includes(g.id));
   const hero = `<div class="hero card"><div class="summary">${ring(s.completion)}
@@ -1237,7 +1311,7 @@ function advanced() {
     ${group('One person', `<div class="buttons">${singles}</div><p class="hint">Use this file to share with one person.</p>
       ${Store.latestBackup('takeover') ? `<div class="buttons">${btn('exportTakeover', 'Save the copy from before syncing', { cls: 'ghost' })}</div>` : ''}`)}
     ${group('Install on iPhone', `<ol><li>Open this app's https web address in Safari.</li><li>Tap the Share button.</li><li>Tap "Add to Home Screen", then "Add".</li><li>Open it from the home screen and enter your data there.</li></ol>`)}
-    <p class="hint">PROJECT 2027 · version 1.6 · data format ${P27.SCHEMA_VERSION}</p>
+    <p class="hint">PROJECT 2027 · version 1.7 · data format ${P27.SCHEMA_VERSION}</p>
     <div class="card danger"><p>Erases everything on this phone.${who ? ' The online copy stays.' : ''}</p>${btn('reset', 'Reset all data', { cls: 'destructive' })}</div>`;
 }
 
@@ -1412,7 +1486,7 @@ function reviewForm(s) {
   return `<form data-form="agree" data-profile="${s.id}" novalidate>
       <h3>${esc(s.name)}</h3>
       ${s.reviewable.length ? `${selectField('Goal', 'goal', s.reviewable[0].id, s.reviewable.map((g) => [g.id, `${g.title} (${P27.pctText(g.pct)})`]))}
-      ${numberField('Agreed percentage (0 to 100)', 'pct', '')}
+      ${numberField('Agreed percentage (below 100)', 'pct', '')}
       <button class="btn secondary">Save agreed percentage</button>` : '<p class="muted">No goals available to review.</p>'}
       ${agreed.length ? `<ul class="public">${agreed.map((g) => `<li>${esc(g.title)} <span class="muted">${P27.num(g.pct)}% · Agreed ${short(g.date)}</span></li>`).join('')}</ul>` : ''}
     </form>`;
@@ -1564,6 +1638,8 @@ function progressLine(goal) {
   if (goal.type === 'habit') {
     const s = P27.habitStats(goal, today());
     const done = daysDone(goal);
+    if (s.yearly) return `${s.yearCount} of ${plural(s.yearNeed, 'time')} this year`;
+    if (s.occasional) return `${plural(done, 'day')} done`;
     return s.weekly ? weekText(s) : done ? `${plural(done, 'day')} done` : '';
   }
   if (goal.type === 'numerical') {
@@ -1600,8 +1676,8 @@ const withUnitText = (text, unit) => `${text}${unit ? (unit === '%' ? '%' : ` ${
 /* Says so when a hand-set or synced percentage is hiding updates. */
 function warning(goal) {
   if (goal.status === 'completed') return '';
-  const { source, pct } = P27.completion(goal);
-  const tracked = (goal.type === 'milestone' && goal.milestones.length) || (goal.type === 'habit' && goal.checkins.length);
+  const { source, pct } = P27.completion(goal, today());
+  const tracked = (goal.type === 'milestone' && goal.milestones.length > 1) || (goal.type === 'habit' && goal.checkins.length);
   const text = source === 'carried' ? `Using ${P27.num(pct)}% from your other device, so updates don't count.`
     : !tracked ? '' : source === 'manual' ? `You set ${P27.num(pct)}% by hand, so updates don't count.`
       : source === 'agreed' ? `Agreed: ${P27.num(pct)}%, so updates don't count.` : '';
@@ -1669,6 +1745,9 @@ function primaryControl(goal) {
       return `${toggle}<form data-form="step" data-id="${esc(goal.id)}" data-slot="first" class="update-form" novalidate>${field('First step', 'step', '', { maxlength: 200, autocomplete: 'off' })}${saveButton('Add')}</form>`;
     }
     const next = goal.milestones.filter((m) => !m.done).slice(0, practice ? 1 : 3);
+    if (!next.length && goal.status !== 'completed' && !viewing()) {
+      return `${toggle}<form data-form="step" data-id="${esc(goal.id)}" data-slot="next" class="update-form" novalidate>${field('Next step', 'step', '', { maxlength: 200, autocomplete: 'off' })}${saveButton('Add')}</form>`;
+    }
     return toggle + next.map((m) => btn('toggleStep', `<span class="box" aria-hidden="true"></span><span>${practice ? 'Next step: ' : ''}${esc(m.title)}</span>`, { id: goal.id, arg: m.id, cls: 'secondary wide next-step', extra: 'aria-pressed="false"' })).join('');
   }
   if (template === 'money') {
@@ -1717,7 +1796,7 @@ function winTrail(wins) {
 }
 
 /* Count, month trail, the log field and the newest wins. */
-function winsBlock(goal, primary) {
+function winsBlock(goal, primary, after = '', canLog = true) {
   const wins = winsOf(goal.id);
   const done = goal.status === 'completed';
   if (done && !wins.length) return '';
@@ -1732,25 +1811,32 @@ function winsBlock(goal, primary) {
   return `<div class="wins">
     <p class="${wins.length ? 'progress-line' : 'muted'}">${wins.length ? `${plural(wins.length, 'small win')}${done ? ' along the way' : ''} <span class="muted">${last}</span>` : 'No small wins yet'}</p>
     ${ui.quick ? '' : winTrail(wins)}
-    ${done || viewing() ? '' : `<form data-form="win" data-id="${esc(goal.id)}" novalidate>${field('What did you do? (optional)', 'win', '', { maxlength: 120, autocomplete: 'off', enterkeyhint: 'done' })}<button class="btn ${primary ? 'primary' : 'secondary'} wide big">Log a small win</button></form>`}
+    ${!canLog || done || viewing() ? '' : `<form data-form="win" data-id="${esc(goal.id)}" novalidate>${field('What did you do? (optional)', 'win', '', { maxlength: 120, autocomplete: 'off', enterkeyhint: 'done' })}<button class="btn ${primary ? 'primary' : 'secondary'} wide big">Log a small win</button></form>`}
+    ${after}
     ${shown.length ? `<ul>${shown.map(item).join('')}</ul>` : ''}
     ${wins.length > 3 ? btn('allWins', ui.allWins ? 'Show fewer' : `Show all (${wins.length})`, { cls: 'ghost' }) : ''}</div>`;
 }
 
-/* The optional guess for a goal with no steps to count. */
+/* A project with fewer than two steps has nothing to count. */
+const uncounted = (goal) => goal.type === 'milestone' && goal.milestones.length < 2;
+
+/* Your own judgment, for a goal with nothing to count. A project shows the choices; a one-time goal folds them. */
 function levelBlock(goal) {
-  if (goal.status === 'completed' || goal.archived || viewing() || goal.milestones.length) return '';
+  if (goal.status === 'completed' || goal.archived || viewing() || (goal.type !== 'completion' && !uncounted(goal))) return '';
   const current = handSet(goal);
   const choices = [[null, 'Not set'], ...LEVELS.map(([v, name]) => [v, `${name} ${v}%`])];
-  return more('level', `<div class="levels" role="group" aria-label="How far along">${choices.map(([v, text]) => btn('level', text, { id: goal.id, arg: v ?? '', cls: 'toggle', extra: `aria-pressed="${current === v}"` })).join('')}</div>
-    <p class="hint">Optional. Your own judgment. It moves your bar and your points.</p>`, `How far along? <em>${current === null ? 'Not set' : levelName(current)}</em>`);
+  const buttons = `<div class="levels" role="group" aria-label="How far along">${choices.map(([v, text]) => btn('level', text, { id: goal.id, arg: v ?? '', cls: 'toggle', extra: `aria-pressed="${current === v}"` })).join('')}</div>`;
+  const title = `How far along? <em>${current === null ? 'Not set' : levelName(current)}</em>`;
+  if (goal.type === 'milestone') return `<div class="how-far"><h3 class="label">${title}</h3>${buttons}</div>`;
+  return more('level', `${buttons}
+    <p class="hint">Optional. Your own judgment. It moves your bar and your points.</p>`, title);
 }
 
 /* One muted line under the bar: how far the goal is and what that is worth now. Nothing where
    0% would mislead. A percentage already on screen is not repeated. */
 function scoreLine(goal, picker) {
   if (goal.status === 'completed' || goal.archived) return '';
-  const { pct, source } = P27.completion(goal);
+  const { pct, source } = P27.completion(goal, today());
   if (!(pct > 0)) {
     if (goal.type === 'habit' && today() < P27.YEAR_START) return '';
     const noTarget = goal.type === 'numerical' && P27.templateOf(goal) !== 'loan' && !(goal.config.target > 0);
@@ -1759,26 +1845,30 @@ function scoreLine(goal, picker) {
   // A warning states the percentage, and so does the picker's heading when the value is not one of its choices.
   const set = handSet(goal);
   const said = warning(goal) || (picker && set !== null && !LEVELS.some(([v]) => v === set));
-  const worth = `${shortPts(P27.goalPoints(goal, points()))} of ${P27.num(points()[goal.difficulty])} points`;
+  const worth = `${shortPts(P27.goalPoints(goal, points(), today()))} of ${P27.num(points()[goal.difficulty])} points`;
   return `<p class="score">${said ? worth : `${P27.pctText(pct)} · ${worth}`}</p>`;
 }
 
 /* A weekly habit's bar is the share of the year's weeks already met, from habitShare itself. */
 function weeksLine(goal) {
-  if (goal.type !== 'habit' || goal.config.frequency !== 'weekly' || goal.status === 'completed' || P27.completion(goal).source !== 'calculated') return '';
+  if (goal.type !== 'habit' || goal.config.frequency !== 'weekly' || goal.status === 'completed' || P27.completion(goal, today()).source !== 'calculated') return '';
   const start = goal.startDate > P27.YEAR_START ? goal.startDate : P27.YEAR_START;
-  const share = P27.habitShare(goal);
+  const share = P27.habitShare(goal, today());
   if (start > P27.YEAR_END || (today() < P27.YEAR_START && !share)) return '';
   let weeks = 0;
   for (let monday = P27.weekStart(start); monday <= P27.YEAR_END; monday = P27.addDays(monday, 7)) weeks++;
   return `<p class="score">The bar counts finished weeks: ${Math.round((share * weeks) / 100)} of ${weeks}</p>`;
 }
 
+/* The one plain line under a "now and then" goal: how it fills. */
+const nowAndThenLine = (goal) => (!P27.isNowAndThen(goal) || goal.status === 'completed' ? ''
+  : `<p class="muted how-it-fills">Each day adds ${P27.NOW_AND_THEN.perDay}%. Done on ${P27.NOW_AND_THEN.fullDays} or more days, it is full on Dec 31.</p>`);
+
 /* Progress line, bar, warnings, links and the control: shared by the goal screen and Quick update. */
 function updateArea(goal) {
   const done = goal.status === 'completed';
   const wins = logsWins(goal);
-  const open = wins && (goal.type === 'completion' || !goal.milestones.length); // no steps that count
+  const open = wins && (goal.type === 'completion' || uncounted(goal)); // no steps that count
   const line = open ? '' : progressLine(goal);
   const { pct } = P27.progress(goal, today());
   const books = P27.templateOf(goal) === 'books' && !done ? spines(goal) : '';
@@ -1788,7 +1878,8 @@ function updateArea(goal) {
   const target = missingTarget(goal);
   const editLink = (label, name) => btn('edit', label, { id: goal.id, arg: name, cls: 'ghost link' });
   const control = done ? '' : primaryControl(goal);
-  const picker = open ? levelBlock(goal) : '';
+  const picker = levelBlock(goal);
+  const beside = goal.type === 'milestone'; // a project's choices sit right by the log field
   const score = scoreLine(goal, !!picker);
   const action = control && `<div class="primary-control">${control}</div>`;
   return `${line ? `<p class="progress-line">${esc(line)}</p>` : ''}
@@ -1796,10 +1887,12 @@ function updateArea(goal) {
     ${open ? '' : `${books ? `${books}${handSet(goal) === null ? '' : bar(pct, 'thick')}` : meter(goal, 'thick')}${score}`}
     ${later ? editLink('Add your start for points', later.field) : ''}
     ${target ? editLink('Set a target', target) : ''}
-    ${startsOnTarget(goal) ? '<p class="muted">Already on target. Use Mark complete.</p>' : ''}
+    ${startsOnTarget(goal) ? `<p class="muted">Already on target. ${P27.finishable(goal, today()) ? 'Use Mark complete.' : 'Log one number, then Mark complete.'}</p>` : ''}
     ${warning(goal)}
-    ${open ? `${winsBlock(goal, true)}${picker}${bar(pct, 'thick')}${score}${action}` : `${action}${wins ? winsBlock(goal, false) : ''}`}
+    ${open ? `${winsBlock(goal, true, beside ? picker : '')}${beside ? '' : picker}${bar(pct, 'thick')}${score}${action}` : `${action}${wins ? winsBlock(goal, false) : ''}${picker}`}
     ${weeksLine(goal)}
+    ${nowAndThenLine(goal)}
+    ${P27.isNowAndThen(goal) && winsOf(goal.id).length ? winsBlock(goal, false, '', false) : ''}
     ${photoStrip(goal)}`;
 }
 
@@ -1836,9 +1929,11 @@ function entryForm(goal, list, e) {
 
 /* Not started, In progress or Completed, for every type. */
 function statusControl(goal) {
-  if (goal.archived || viewing()) return '';
+  if (goal.archived || viewing() || (goal.status === 'completed' && P27.fullAtYearEnd(goal, today()))) return '';
   const logged = P27.hasProgress({ ...goal, status: 'not_started' });
-  return `<div class="segmented" role="group" aria-label="Status">${[['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
+  const choices = [['not_started', 'Not started'], ['in_progress', 'In progress'], ['completed', 'Completed']]
+    .filter(([v]) => v !== 'completed' || goal.status === v || P27.finishable(goal, today()));
+  return `<div class="segmented" role="group" aria-label="Status">${choices
     .map(([v, t]) => btn('setStatus', t, { id: goal.id, arg: v, cls: 'segment', extra: `aria-pressed="${goal.status === v}"` })).join('')}</div>
     ${logged ? '<p class="hint">Changing status keeps what you logged.</p>' : ''}`;
 }
@@ -1918,9 +2013,11 @@ function habitExtras(goal) {
     cells += btn('calDay', `${Number(d.slice(8))}${checked ? icon('check') : ''}`, { id: goal.id, arg: d, cls: `cal-day${checked ? ' on' : ''}${d === day ? ' today' : ''}`, disabled: closed, aria: `${short(d)}, ${checked ? 'done' : 'not done'}`, extra: `aria-pressed="${checked}"` });
   }
   const unit = s.weekly ? 'week' : 'day';
+  const stats = s.occasional ? `<p><strong>${s.dayCount}</strong><span>${s.dayCount === 1 ? 'day' : 'days'} done</span></p>` : s.yearly ? `<p><strong>${s.yearCount}</strong><span>of ${s.yearNeed} this year</span></p>`
+    : `<p><strong>${s.current}</strong><span>${unit} streak</span></p><p><strong>${s.longest}</strong><span>longest</span></p>${s.consistency === null ? '' : `<p><strong>${P27.pctText(s.consistency)}</strong><span>consistency</span></p>`}`;
   return `${practice ? '<p class="hint">Practice adds no points.</p>' : ''}
-    <div class="stats"><p><strong>${s.current}</strong><span>${unit} streak</span></p><p><strong>${s.longest}</strong><span>longest</span></p>${s.consistency === null ? '' : `<p><strong>${P27.pctText(s.consistency)}</strong><span>consistency</span></p>`}</div>
-    <p class="muted">${s.weekly ? `${goal.config.perWeek} per week` : 'Every day'}</p>
+    <div class="stats">${stats}</div>
+    <p class="muted">${s.occasional ? 'Now and then' : s.yearly ? `${plural(s.yearNeed, 'time')} this year` : s.weekly ? `${goal.config.perWeek} per week` : 'Every day'}</p>
     ${goal.config.definition ? `<p><span class="label">What counts</span><br>${esc(goal.config.definition)}</p>` : btn('edit', 'Add what counts', { id: goal.id, arg: 'definition', cls: 'ghost' })}
     <div class="calendar"><div class="cal-head">${btn('calPrev', icon('left'), { cls: 'icon-btn', aria: 'Previous month', disabled: month === 1 })}<strong>${P27.formatDay(first, { month: 'long', year: 'numeric' })}</strong>${btn('calNext', icon('right'), { cls: 'icon-btn', aria: 'Next month', disabled: month === 12 })}</div>
       <div class="cal-grid">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((n) => `<span class="cal-name" aria-hidden="true">${n}</span>`).join('')}${cells}</div></div>`;
@@ -1982,7 +2079,7 @@ function detailsList(goal) {
   let target = '';
   if (template === 'loan') target = 'Paid off';
   else if (goal.type === 'numerical' && c.target !== null) target = P27.isDollars(goal) ? P27.money(c.target) : template === 'coaches' ? `${c.target} coaches${c.target2 === null ? '' : `, about ${c.target2} students`}` : `${P27.num(c.target)} ${c.unit}`;
-  else if (goal.type === 'habit') target = c.frequency === 'daily' ? 'Every day' : `${c.perWeek} per week`;
+  else if (goal.type === 'habit') target = c.frequency === 'occasional' ? 'Now and then' : c.frequency === 'yearly' ? `${plural(c.perYear, 'time')} this year` : c.frequency === 'daily' ? 'Every day' : `${c.perWeek} per week`;
   else if (goal.type === 'milestone') target = goal.milestones.length ? `All ${goal.milestones.length} steps` : '';
   else if (template === 'body') target = P27.bodyMetrics(goal).filter((m) => m.rule.target !== null).map((m) => P27.targetText(m.rule, m.unit)).join(' and ');
   else if (template === 'golf') target = c.target === null ? '' : `Average below ${c.target}`;
@@ -1994,20 +2091,19 @@ function detailsList(goal) {
 
 /* What the goal is worth right now and which percentage is in use. */
 function pointsBlock(goal) {
-  const c = P27.completion(goal);
+  const c = P27.completion(goal, today());
   const manual = c.source === 'manual' || c.source === 'agreed' || c.source === 'carried';
   const byHand = P27.MANUAL_TYPES.includes(goal.type) && goal.status !== 'completed';
-  return `<p class="status-line"><span>Completion <strong>${manual ? `${P27.num(c.pct)}%` : P27.pctText(c.pct)}</strong></span><span><strong>${P27.pts(P27.goalPoints(goal, points()))}</strong> of ${P27.num(points()[goal.difficulty])} pts</span></p>
+  return `<p class="status-line"><span>Completion <strong>${manual ? `${P27.num(c.pct)}%` : P27.pctText(c.pct)}</strong></span><span><strong>${P27.pts(P27.goalPoints(goal, points(), today()))}</strong> of ${P27.num(points()[goal.difficulty])} pts</span></p>
     <p class="hint source">${percentSource(c.source, c.date)}${goal.archived ? ' · Archived. No longer counts.' : ''}</p>
     ${c.note ? `<p class="hint">${esc(c.note)}</p>` : ''}
-    ${goal.type === 'habit' && c.source === 'calculated' ? '<p class="hint">Points count the whole year.</p>' : ''}
+    ${goal.type === 'habit' && !P27.isNowAndThen(goal) && c.source === 'calculated' ? '<p class="hint">Points count the whole year.</p>' : ''}
     ${byHand ? `<form data-form="override" data-id="${esc(goal.id)}" class="inline-form" novalidate>${numberField('Set % by hand', 'pct', '')}<button class="btn secondary">Set</button></form>` : ''}
     ${byHand && manual && !warning(goal) ? btn('clearOverride', 'Count my updates', { id: goal.id }) : ''}`;
 }
 
 function detailView(goal) {
   const done = goal.status === 'completed';
-  const reached = P27.progress(goal, today()).reached;
   const late = !done && goal.deadline && goal.deadline < today();
   const flags = [bonusFlag(goal), goal.isPrivate ? `<p class="flag">${icon('lock')} Private</p>` : '', late ? `<p class="flag overdue">Late: due ${short(goal.deadline)}</p>` : '', goal.health ? '<p class="flag">Not medical advice.</p>' : ''].join('');
   const steps = goal.type === 'milestone' && !goal.milestones.length ? '' : stepsBlock(goal);
@@ -2025,12 +2121,126 @@ function detailView(goal) {
       ${flags}
     </header>
     <div class="sheet-body">
+      ${kindBlock(goal)}
       ${updateArea(goal)}
       ${ideasBlock(goal)}
       ${more('goal', body)}
     </div>
-    <footer class="sheet-foot">${done ? `<span class="done-on">${icon('check')} Done ${short(goal.completedAt)}</span>${btn('reopen', 'Reopen', { id: goal.id })}`
-    : `${reached ? '<p class="note-ok">Target reached.</p>' : ''}${btn('complete', 'Mark complete', { id: goal.id, cls: `${reached ? 'primary' : 'secondary'} wide` })}`}</footer>`;
+    <footer class="sheet-foot">${done ? `<span class="done-on">${icon('check')} Done ${short(goal.completedAt)}</span>${P27.fullAtYearEnd(goal, today()) ? '' : btn('reopen', 'Reopen', { id: goal.id })}`
+    : completeControl(goal)}</footer>`;
+}
+
+/* One short line on what still finishes a goal. */
+function finishNote(goal) {
+  const template = P27.templateOf(goal);
+  const c = goal.config;
+  if (goal.type === 'habit') {
+    if (today() < P27.YEAR_START) return 'Check-offs start Jan 1.';
+    if (c.frequency === 'occasional') return `Full ${today() < P27.YEAR_END ? 'on Dec 31 ' : ''}once done on ${P27.NOW_AND_THEN.fullDays} or more days.`;
+    return c.frequency === 'yearly' ? `Check off ${plural(c.perYear, 'time')} to finish` : 'Fills up as you check off days';
+  }
+  if (goal.type === 'numerical') {
+    if (template === 'loan') return c.baseline > 0 ? 'Pay the balance to $0 to finish' : 'Add the starting balance to finish';
+    if (!(c.target > 0)) return 'Set a target to finish';
+    const word = ['books', 'coaches', 'golfers'].includes(template) ? template : c.unit;
+    return `Reach ${P27.isDollars(goal) ? P27.money(c.target) : `${P27.num(c.target)}${word ? ` ${word}` : ''}`} to finish`;
+  }
+  if (template === 'body') return c.weight.target === null || c.fat.target === null ? 'Set both targets to finish' : 'Reach both targets to finish';
+  if (missingTarget(goal)) return 'Set a target to finish';
+  if (template === 'golf') return `Average below ${P27.num(c.target)} to finish`;
+  if (c.direction === 'range') return `Log ${withUnitText(`${P27.num(c.min)} to ${P27.num(c.max)}`, c.unit)} to finish`;
+  const way = { higher: ' or more', lower: ' or less', atmost: ' or less', exact: '' }[c.direction];
+  return `Log ${withUnitText(P27.num(c.target), c.unit)}${way} to finish`;
+}
+
+/* Mark complete appears only when the records allow it. */
+function completeControl(goal) {
+  // A habit says this before the year even if something would otherwise finish it.
+  if (!P27.finishable(goal, today())) return `<p class="muted finish-note">${esc(finishNote(goal))}</p>`;
+  const allSteps = goal.type === 'milestone' && goal.milestones.length > 0 && stepCount(goal) === goal.milestones.length;
+  const reached = goal.type === 'habit' || P27.progress(goal, today()).reached;
+  const note = allSteps ? 'All steps done. Add the next one, or mark complete.' : reached ? 'Target reached.' : '';
+  return `${note ? `<p class="note-ok">${note}</p>` : ''}${btn('complete', 'Mark complete', { id: goal.id, cls: `${reached ? 'primary' : 'secondary'} wide` })}`;
+}
+
+/* ---------- How a goal counts, and changing it in a couple of taps ---------- */
+
+const KINDS_OF_GOAL = [['daily', 'Every day'], ['weekly', 'Some days a week'], ['yearly', 'A few times this year'], ['occasional', 'Now and then'], ['count', 'Count up'], ['measure', 'Measure'], ['once', 'One-time'], ['project', 'Project']];
+const KIND_TYPE = { daily: 'habit', weekly: 'habit', yearly: 'habit', occasional: 'habit', count: 'numerical', measure: 'performance', once: 'completion', project: 'milestone' };
+const kindOf = (goal) => (goal.type === 'habit' ? goal.config.frequency : Object.keys(KIND_TYPE).find((k) => KIND_TYPE[k] === goal.type));
+function kindText(kind, n, goal) {
+  if (kind === 'weekly') return `${plural(n, 'day')} a week`;
+  if (kind === 'yearly') return `${plural(n, 'time')} this year`;
+  if (kind === 'count' && goal && P27.templateOf(goal) === 'loan') return 'Paid down to $0';
+  if (kind === 'count' && n !== null && n !== undefined) return `Count up to ${goal && P27.isDollars(goal) ? P27.money(n) : P27.num(n)}`;
+  return KINDS_OF_GOAL.find(([k]) => k === kind)[1];
+}
+/* The number that goes with a kind, or undefined when that kind has none here. */
+function kindNumber(goal, kind) {
+  const template = P27.templateOf(goal);
+  if (kind === 'weekly') return goal.config.perWeek;
+  if (kind === 'yearly') return goal.config.perYear;
+  if (kind === 'count') return template === 'loan' ? undefined : goal.config.target;
+  if (kind === 'measure') return template === 'body' || goal.config.direction === 'range' ? undefined : goal.config.target;
+  return undefined;
+}
+
+/* Starter goals whose kind fits poorly, by id only: [kind now, days a week now, better kind, its number]. */
+const SUGGESTED = {
+  E08: ['measure', null, 'once'],
+  // Projects the upgrade left alone because they already held something.
+  M07: ['project', null, 'occasional'], C_M03: ['project', null, 'occasional'], MOM_M04: ['project', null, 'occasional'],
+  MOM_M10: ['project', null, 'occasional'], DAD_E03: ['project', null, 'occasional'], DAD_E09: ['project', null, 'occasional'],
+};
+/* Never applied by itself, and never offered on a completed goal. "Now and then" is offered whatever the project holds; the rest only while
+   the goal is as it started and nothing is logged. */
+function suggestion(goal) {
+  if (!Object.hasOwn(SUGGESTED, goal.id) || goal.status === 'completed') return null;
+  const [from, perWeek, kind, n] = SUGGESTED[goal.id];
+  if (kindOf(goal) !== from || (from === 'weekly' && goal.config.perWeek !== perWeek)) return null;
+  if (kind !== 'occasional' && (P27.hasProgress({ ...goal, status: 'not_started' }) || winsOf(goal.id).length)) return null;
+  return { kind, n };
+}
+
+function kindBlock(goal) {
+  if (goal.archived || viewing()) return '';
+  if (ui.kind?.id !== goal.id) {
+    const tip = suggestion(goal);
+    return `<div class="kind-line"><span>${esc(kindText(kindOf(goal), kindNumber(goal, kindOf(goal)), goal))}</span>${btn('kindOpen', 'Change', { id: goal.id, cls: 'ghost link', aria: 'Change how this counts' })}</div>
+      ${tip ? `<div class="kind-line suggested"><span>Suggested: ${esc(kindText(tip.kind, tip.n, goal))}</span>${btn('kindUse', 'Use', { id: goal.id, aria: `Use: ${kindText(tip.kind, tip.n, goal)}` })}</div>` : ''}`;
+  }
+  const { kind } = ui.kind;
+  const n = kindNumber(goal, kind);
+  const label = { weekly: 'Days a week', yearly: 'Times this year' }[kind] || 'Target';
+  const step = (by, name, aria) => btn('kindStep', icon(name), { arg: by, cls: 'secondary icon-btn', aria });
+  return `<form data-form="kind" data-id="${esc(goal.id)}" class="kind-panel card" novalidate>
+    <div class="levels" role="group" aria-label="How this counts">${KINDS_OF_GOAL.map(([k, text]) => btn('kindPick', text, { arg: k, cls: 'toggle', extra: `aria-pressed="${k === kind}"` })).join('')}</div>
+    ${n === undefined ? '' : `<div class="stepper">${step(-1, 'minus', 'One less')}${numberField(label, `n-${kind}`, n, { inputmode: kind === 'weekly' || kind === 'yearly' ? 'numeric' : 'decimal' })}${step(1, 'plus', 'One more')}</div>`}
+    <div class="buttons"><button class="btn primary">Save</button>${btn('kindClose', 'Cancel', { cls: 'ghost' })}</div></form>`;
+}
+
+/* A 100% typed while the goal was something else must not turn into full points on a one-time goal or project. */
+function retype(goal, type) {
+  const open = (t) => t === 'completion' || t === 'milestone';
+  const manual = P27.latest(goal.overrides);
+  if (open(type) && !open(goal.type) && manual && !manual.carried && manual.pct >= 100) {
+    goal.overrides = goal.overrides.filter((e) => e.date !== today()).concat({ date: today(), at: now(), pct: null, agreed: false });
+  }
+}
+
+/* Change how a goal counts. Everything logged is kept. */
+function applyKind(goalId, kind, n) {
+  ui.kind = null;
+  change(goalId, (g) => {
+    const type = KIND_TYPE[kind];
+    retype(g, type);
+    g.type = type;
+    if (type === 'habit') {
+      g.config.frequency = kind;
+      if (kind === 'weekly') g.config.perWeek = n;
+      if (kind === 'yearly') g.config.perYear = n;
+    } else if (n !== undefined) g.config.target = n;
+  }, 'Goal saved');
 }
 
 const TRACKING = { completion: 'Done or not', numerical: 'Counting', habit: 'Habit', milestone: 'Steps', performance: 'Measuring' };
@@ -2074,7 +2284,7 @@ function editView(goal) {
       ${isNew ? '' : '<p class="hint">Your history is kept.</p>'}
       ${show('tpl:loan', numberField('Starting balance', 'loanStart', c.baseline))}
       ${show('plain:numerical', numberField(g.template === 'books' ? 'Minimum target' : 'Target', 'target', g.type === 'numerical' ? c.target : null))}
-      ${show('habit tpl:practice', `<div class="duo">${selectField('How often', 'frequency', c.frequency, [['daily', 'Daily'], ['weekly', 'Weekly']], { 'data-change': 'editType' })}<div data-weekly>${numberField('Times per week', 'perWeek', c.perWeek, { inputmode: 'numeric' })}</div></div>`)}
+      ${show('habit tpl:practice', `<div class="duo">${selectField('How often', 'frequency', c.frequency, [['daily', 'Daily'], ['weekly', 'Weekly'], ['yearly', 'A few times a year'], ['occasional', 'Now and then']], { 'data-change': 'editType' })}<div data-weekly>${numberField('Times per week', 'perWeek', c.perWeek, { inputmode: 'numeric' })}</div><div data-yearly>${numberField('Times this year', 'perYear', c.perYear, { inputmode: 'numeric' })}</div></div>`)}
       ${show('tpl:golf', numberField('Average must be below', 'golfTarget', c.target))}
       ${show('tpl:body', `<div class="duo">${target('weight', 'Weight (lb)')}${target('fat', 'Body fat (%)')}</div>`)}
       ${show('tpl:none-performance', `<div class="duo">${selectField('Direction', 'direction', c.direction, [['higher', 'Higher is better'], ['lower', 'Lower is better'], ['atmost', 'At most'], ['exact', 'Exact value'], ['range', 'Target range']], { 'data-change': 'editType' })}<div data-range="no">${numberField('Target', 'perfTarget', g.type === 'performance' ? c.target : null)}</div></div>
@@ -2096,6 +2306,7 @@ function syncEditFields() {
       : when.startsWith('tpl:') ? template === when.slice(4) : when === type));
   });
   $('[data-weekly]', form).hidden = form.elements.frequency.value !== 'weekly';
+  $('[data-yearly]', form).hidden = form.elements.frequency.value !== 'yearly';
   const range = form.elements.direction.value === 'range';
   form.querySelectorAll('[data-range]').forEach((el) => { el.hidden = (el.dataset.range === 'yes') !== range; });
 }
@@ -2175,6 +2386,7 @@ function keepDrafts(root) {
 function render() {
   if (blocked) return renderBlocked();
   ensureSteps();
+  if (!blocked) settleYearEnd();
   if (blocked) return renderBlocked();
   const key = focusKey(document.activeElement);
   const inSheet = sheet.contains(document.activeElement);
@@ -2395,6 +2607,7 @@ async function importFile(input) {
 
 function closeSheet() {
   if (ui.photo) { ui.photo = null; render(); return; }
+  ui.kind = null;
   if (ui.quick) { ui.quick = null; ui.entryId = null; render(); return; }
   if (history.state?.inApp) history.back();
   else location.replace(`#/${ui.page}`);
@@ -2499,7 +2712,18 @@ function switchProfile(profileId) {
 
 const ACTIONS = {
   quick: () => { ui.quick = { goalId: null }; render(); if (!matchMedia('(pointer: coarse)').matches) $('#quick-search')?.focus(); },
-  quickPick: (el) => { ui.quick.goalId = el.dataset.id; ui.more.starts = ui.more.level = false; ui.allWins = false; ui.breakUp = null; ui.calMonth = null; ui.entryId = null; render(); },
+  kindOpen: (el) => { const goal = findGoal(el.dataset.id); ui.kind = { id: goal.id, kind: kindOf(goal) }; render(); $('.kind-panel [aria-pressed="true"]', sheet)?.focus(); },
+  kindClose: () => { ui.kind = null; render(); },
+  kindPick: (el) => { ui.kind.kind = el.dataset.arg; render(); },
+  kindStep: (el) => {
+    const input = $('input', el.closest('.stepper'));
+    const max = { weekly: 7, yearly: 365 }[ui.kind.kind] ?? 1e12;
+    const min = max === 1e12 ? 0 : 1;
+    input.value = Math.min(max, Math.max(min, (Number(input.value.replace(/[$,\s]/g, '')) || 0) + Number(el.dataset.arg)));
+  },
+  kindUse: (el) => { const tip = suggestion(findGoal(el.dataset.id)); if (tip) applyKind(el.dataset.id, tip.kind, tip.n); },
+  dismissCorrected: () => { commit(() => { profile().corrected = []; }, false); render(); },
+  quickPick: (el) => { ui.quick.goalId = el.dataset.id; ui.more.starts = ui.more.level = false; ui.allWins = false; ui.breakUp = null; ui.kind = null; ui.calMonth = null; ui.entryId = null; render(); },
   quickBack: () => { ui.quick.goalId = null; ui.entryId = null; render(); },
   close: closeSheet,
   cancelEdit,
@@ -2590,7 +2814,7 @@ const ACTIONS = {
     const goal = findGoal(el.dataset.id);
     const pct = el.dataset.arg === '' ? null : Number(el.dataset.arg);
     if (handSet(goal) === pct) return;
-    const c = P27.completion(goal);
+    const c = P27.completion(goal, today());
     if (c.source === 'agreed') {
       const answer = await ask({ title: 'Replace the agreed percentage?', body: `Agreed: ${P27.num(c.pct)}%. This puts your own choice in its place.`, buttons: [{ label: 'Cancel', value: '' }, { label: 'Replace it', value: 'ok', cls: 'primary' }] });
       if (answer !== 'ok') return;
@@ -2768,6 +2992,16 @@ function saveStartOnly(form, goal) {
   change(goal.id, (g, owner) => setStart(owner, g, start), 'Starting value saved');
 }
 
+/* A typed percentage. 100 is never typed: it takes Mark complete, or for a habit the check-offs. */
+function readPartial(form, goal) {
+  const pct = readNumber(form, 'pct', { required: true, max: 100 });
+  if (pct === undefined) return undefined;
+  const value = Math.round(pct * 100) / 100;
+  if (value < 100) return value;
+  fieldError(form, 'pct', goal.type === 'habit' ? '100% comes from check-offs.' : 'Use Mark complete for 100%.');
+  return undefined;
+}
+
 /* Forms return false when a field is invalid. */
 const FORMS = {
   ownStep: (form) => {
@@ -2837,10 +3071,22 @@ const FORMS = {
     }
     save();
   },
+  kind: (form, goal) => {
+    const { kind } = ui.kind;
+    const name = `n-${kind}`;
+    let n;
+    if (form.elements[name]) {
+      const whole = kind === 'weekly' || kind === 'yearly';
+      n = readNumber(form, name, whole ? { required: true, min: 1, max: kind === 'weekly' ? 7 : 365, whole } : {});
+      if (n === undefined) return false;
+    }
+    applyKind(goal.id, kind, n);
+    return false;
+  },
   override: (form, goal) => {
-    const pct = readNumber(form, 'pct', { required: true, max: 100 });
+    const pct = readPartial(form, goal);
     if (pct === undefined) return false;
-    setOverride(profile(), goal.id, Math.round(pct * 100) / 100, false);
+    setOverride(profile(), goal.id, pct, false);
     return false;
   },
   agree: (form) => {
@@ -2848,9 +3094,9 @@ const FORMS = {
     const goal = findGoal(form.elements.goal.value, owner);
     // Checked again here: only a goal the other person may see can be reviewed.
     if (!goal || goal.isPrivate || goal.archived || goal.status === 'completed' || !P27.MANUAL_TYPES.includes(goal.type)) return fieldError(form, 'goal', 'This goal can no longer be reviewed.');
-    const pct = readNumber(form, 'pct', { required: true, max: 100 });
+    const pct = readPartial(form, goal);
     if (pct === undefined) return false;
-    setOverride(owner, goal.id, Math.round(pct * 100) / 100, true);
+    setOverride(owner, goal.id, pct, true);
   },
   loanStart: (form, goal) => {
     const start = readNumber(form, 'start');
@@ -2923,9 +3169,10 @@ const FORMS = {
   step: (form, goal) => {
     const title = form.elements.step.value.trim();
     if (!title) return fieldError(form, 'step', 'Describe the step.');
-    // A first step starts counting steps, which would drop a percentage that was set rather than counted.
-    const first = goal.type === 'milestone' && !goal.milestones.length && goal.status !== 'completed';
-    const level = first ? handSet(goal) : null;
+    // A second step starts counting steps, which would drop a percentage that was set rather than counted.
+    const second = goal.type === 'milestone' && goal.milestones.length === 1 && goal.status !== 'completed';
+    const level = second ? handSet(goal) : null;
+    const counted = stepCount(goal) * 50; // of the two steps there will be
     const add = () => {
       const box = $(`${formKey(form)} input`, sheet);
       if (box) box.value = '';
@@ -2934,17 +3181,17 @@ const FORMS = {
       const saved = change(goal.id, (g, owner) => {
         g.milestones.push({ id: stepId, title, done: false, doneDate: null });
         if (level !== null) writeOverride(owner, g, null, false, 'Counting steps instead');
-      }, form.dataset.slot === 'first' || level !== null ? 'Step added' : undefined);
-      // The first-step form is gone once it has saved, so focus moves to the new step's box.
-      (saved && form.dataset.slot === 'first' ? $(`[data-act="toggleStep"][data-arg="${stepId}"]`, sheet) : $(`${formKey(form)} input`, sheet))?.focus();
+      }, form.dataset.slot !== 'list' || level !== null ? 'Step added' : undefined);
+      // The first-step and next-step forms are gone once saved, so focus moves to the new step's box.
+      (saved && form.dataset.slot !== 'list' ? $(`[data-act="toggleStep"][data-arg="${stepId}"]`, sheet) : $(`${formKey(form)} input`, sheet))?.focus();
     };
     if (!level) add(); // nothing set, or 0%: counting steps takes nothing away
     else {
-      const worth = P27.goalPoints(goal, points());
-      const { source } = P27.completion(goal);
+      const worth = P27.goalPoints(goal, points(), today());
+      const { source } = P27.completion(goal, today());
       const whose = source === 'agreed' ? `Agreed: ${P27.num(level)}%. Counting steps replaces it. `
         : source === 'carried' ? `${P27.num(level)}% came from your other phone. Counting steps replaces it. ` : '';
-      ask({ title: 'Count steps instead?', body: `${whose}Your bar will go from ${P27.num(level)}% (${shortPts(worth)} points) to 0%, then grow as you tick steps. Your small wins stay.`,
+      ask({ title: 'Count steps instead?', body: `${whose}Your bar will go from ${P27.num(level)}% (${shortPts(worth)} points) to ${counted}%, then grow as you tick steps. Your small wins stay.`,
         buttons: [{ label: `Keep ${levelName(level).toLowerCase()}`, value: '' }, { label: 'Add step and count steps', value: 'ok', cls: 'primary' }] })
         .then((answer) => { if (answer === 'ok') add(); });
     }
@@ -2960,7 +3207,7 @@ const FORMS = {
     change(goal.id, (g, owner) => {
       started(g);
       record(owner, g, 'progress', text, `win:${P27.newId('w')}`);
-    }, 'Small win saved');
+    }, uncounted(goal) ? 'Small win saved. How far along?' : 'Small win saved');
     if (!sheet.querySelector('form[data-form="win"]')?.contains(document.activeElement)) sheet.querySelector('form[data-form="win"] button')?.focus({ preventScroll: true });
     return false;
   },
@@ -3070,6 +3317,7 @@ function saveGoal(form) {
   } else if (type === 'habit' || template === 'practice') {
     config.frequency = f.frequency.value;
     config.perWeek = read('perWeek', { required: true, min: 1, max: 7, whole: true }) || 1;
+    if (config.frequency === 'yearly') config.perYear = read('perYear', { required: true, min: 1, max: 365, whole: true }) || config.perYear;
     config.definition = f.definition.value.trim();
   } else if (template === 'golf') {
     config.target = read('golfTarget');
@@ -3100,6 +3348,7 @@ function saveGoal(form) {
   if (existing) {
     const dateChanged = completedAt !== existing.completedAt;
     const kept = change(id, (g, owner) => {
+      retype(g, type);
       Object.assign(g, fields, { completedAt });
       if (dateChanged) record(owner, g, 'completion', 'Completed', 'done', completedAt);
     }, 'Goal saved');
@@ -3265,6 +3514,7 @@ async function route() {
       ui.more.goal = ui.more.ideas = ui.more.edit = ui.more.starts = ui.more.level = false;
       ui.allWins = false;
       ui.breakUp = null;
+      ui.kind = null;
     }
     ui.goalId = goalId;
     if (goalId !== 'new' && !findGoal(goalId)) { location.replace(`#/${ui.page}`); return; }
@@ -3284,6 +3534,7 @@ async function route() {
     ui.more.goal = ui.more.ideas = ui.more.edit = ui.more.starts = ui.more.level = false;
     ui.allWins = false;
     ui.breakUp = null;
+    ui.kind = null;
     if (ui.page !== wasPage) {
       ui.more = {};
       ui.limit = 10;

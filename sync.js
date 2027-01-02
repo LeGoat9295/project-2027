@@ -247,7 +247,7 @@ const Sync = (() => {
       keptPrivate = rows.filter((r) => wasPrivate.has(r.id) && wasPrivate.get(r.id) !== !!r.private).map((r) => r.id);
       if (blank && saved.name) next.name = saved.name;
     } else if (!saved.published_at && blank && starters.length) {
-      next = { ...local, goals: starters };
+      next = { ...local, goals: starters.map((g) => P27.upgradeGoal(g, who)) };
     }
     if (next && !hooks.commit((s) => { s.profiles[s.profiles.findIndex((p) => p.id === who)] = next; })) {
       throw new Error('The synced goals could not be saved on this device, so nothing was changed.');
@@ -419,7 +419,7 @@ const Sync = (() => {
         return { ...P27.remoteSide(id, row, rows), goals: P27.publicRows(rows), at: row.published_at, stalePoints: !!row.points_used && P27.DIFFICULTIES.some((d) => row.points_used[d] !== state.settings.points[d]) };
       }
       const profile = profileOf(id);
-      if (id === me) return { ...P27.summary(profile, state.settings.points, hooks.today()), goals: P27.publicGoals(profile, state.settings.points), reviewable: [] };
+      if (id === me) return { ...P27.summary(profile, state.settings.points, hooks.today()), goals: P27.publicGoals(profile, state.settings.points, hooks.today()), reviewable: [] };
       const blank = P27.summary({ id, name: row?.name || profile.name, goals: [] }, state.settings.points, hooks.today());
       return { ...blank, goals: [], monthly: blank.monthly.map(() => null), waiting: true };
     });
